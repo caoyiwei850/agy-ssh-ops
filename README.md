@@ -1,33 +1,41 @@
+**中文** · [English](./README.en.md)
+
+---
+
 # agy-ssh-ops
 
-Native Antigravity plugin (MCP Server + MCP Apps UI + Lifecycle Hooks) for remote server operations and multi-engine database management.
+面向 **Google Antigravity** 的原生 SSH 运维插件（MCP Server + MCP Apps UI + 生命周期 Hooks），零 DSH/Cordis 依赖，源自 [caoyiwei850/dsh-ssh-ops](https://github.com/caoyiwei850/dsh-ssh-ops)。
 
-> Ported from [caoyiwei850/dsh-ssh-ops](https://github.com/caoyiwei850/dsh-ssh-ops) as a standalone Antigravity-native project with zero DSH/Cordis dependencies.
+## 核心功能
 
-## Features
+- **右侧边栏（`aux_pane` — SSH Terminal）**：内置 xterm.js 交互式终端（断线缓冲续读、主题同步、缩放、搜索）、SFTP 文件浏览与在线编辑、端口转发隧道、会话日志、数据库查询面板与危险命令审批横幅。
+- **左侧全局页（`global` — SSH Ops）**：管理服务器与分组、共享凭据、跳板机与 SOCKS5/HTTP CONNECT 代理、OpenSSH 配置导入、兼容 DSH 的加密备份、AI 安全策略与功能开关。
+- **按对话绑定主机（`hooks.json`）**：自动识别当前对话 `conversationId`，多对话并发时各自锁定目标主机并拦截跨机操作。
+- **41 个模型工具**：覆盖 SSH 会话、SFTP、多引擎数据库（MySQL / PostgreSQL / openGauss / SQLite / ClickHouse / Redis / MongoDB）、隧道、会话日志与批量执行。
+- **安全默认**：
+  - 本机 `0600` 权限 AES-256-GCM 加密凭据库（`${PLUGIN_DATA}/credentials.enc.json`，无系统 Keychain 弹窗）。
+  - 凭据写入、UI RPC、危险命令审批仅走 `visibility: ["app"]` 私有工具，模型不可见、不可调用。
 
-- **Right Side Pane (`aux_pane` — SSH Terminal)**: Interactive xterm.js terminal with server-buffered reconnect replay, theme sync, search, zoom, SFTP browser & editor, port forwarding tunnels, session logs, database workbench, and operator approval banner.
-- **Left Sidebar Full Page (`global` — SSH Ops)**: Manage servers, groups, shared credentials, jump hosts, SOCKS5/HTTP CONNECT proxies, OpenSSH imports, DSH-compatible encrypted backups, AI safety policies, and feature toggles.
-- **Per-Conversation Target Pinning (`hooks.json`)**: Automatically binds concurrent Antigravity conversations to their own SSH targets and blocks cross-server access while pinned.
-- **41 Model-Facing MCP Tools**: Full SSH session, SFTP, database (MySQL, PostgreSQL, openGauss, SQLite, ClickHouse, Redis, MongoDB), tunnel, session log, and batch execution coverage.
-- **Security by Default**:
-  - Owner-only (`0600`) local AES-256-GCM encrypted credential vault under `${PLUGIN_DATA}/credentials.enc.json` (no OS Keychain prompts).
-  - Secrets, UI RPCs, and dangerous-command approvals run exclusively over `visibility: ["app"]` app-only MCP tools invisible to the LLM.
-
-## Build & Install
+## 安装
 
 ```bash
+git clone https://github.com/caoyiwei850/agy-ssh-ops.git
+cd agy-ssh-ops
 npm install
 npm run build
 npm run install:local
 ```
 
-Run the 5-phase test suite (11 tests):
+运行完后，在 Antigravity 插件管理页启用 **SSH Ops**（如侧边栏未立即出现，刷新或重启一次 Antigravity）。
+
+## 测试
+
+运行 5 阶段测试套件（共 11 个测试）：
 
 ```bash
 npm test
 ```
 
-## License
+## 开源协议
 
-MIT — see [LICENSE](./LICENSE).
+MIT — 详见 [LICENSE](./LICENSE)。
