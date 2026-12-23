@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ssh-ops": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/bin/ssh-ops-mcp.mjs",
+        "--data-dir=${PLUGIN_DATA}",
+        "--ui-dir=${PLUGIN_ROOT}/ui"
+      ]
+    }
+  }
+}

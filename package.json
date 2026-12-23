@@ -1,0 +1,62 @@
+{
+  "name": "agy-ssh-ops",
+  "version": "0.1.0",
+  "description": "Native Antigravity plugin (MCP Server + MCP Apps UI) for SSH terminal, SFTP, port forwarding, session logs, and multi-engine database operations.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/caoyiwei850/agy-ssh-ops.git"
+  },
+  "bugs": {
+    "url": "https://github.com/caoyiwei850/agy-ssh-ops/issues"
+  },
+  "homepage": "https://github.com/caoyiwei850/agy-ssh-ops#readme",
+  "keywords": [
+    "antigravity",
+    "plugin",
+    "mcp",
+    "mcp-app",
+    "ssh",
+    "sftp",
+    "terminal",
+    "xterm",
+    "database"
+  ],
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "gen:xterm-css": "node scripts/gen-xterm-css.mjs",
+    "build:mcp": "node scripts/build-mcp.mjs",
+    "build:ui": "node scripts/build-ui.mjs",
+    "build:plugin": "node scripts/build-plugin.mjs",
+    "build": "npm run gen:xterm-css && npm run build:mcp && npm run build:ui && npm run build:plugin",
+    "install:local": "node scripts/install-local.mjs",
+    "test:phase1": "node --test test/phase1-host.test.mjs",
+    "test:phase2": "node --test test/phase2-mcp.test.mjs",
+    "test:phase3": "node --test test/phase3-ui.test.mjs",
+    "test:phase4": "node --test test/phase4-plugin.test.mjs",
+    "test:phase5": "node --test test/phase5-conversation-pinning.test.mjs",
+    "test": "node --test test/phase*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@noble/hashes": "1.8.0",
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/addon-search": "0.15.0",
+    "@xterm/xterm": "5.5.0",
+    "mongodb": "^6.10.0",
+    "mysql2": "^3.11.0",
+    "pg": "^8.13.0",
+    "pg-cursor": "^2.22.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "redis": "^4.7.0",
+    "ssh2": "^1.16.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "jsdom": "^26.1.0"
+  }
+}

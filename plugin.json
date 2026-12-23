@@ -1,0 +1,12 @@
+{
+  "name": "ssh-ops",
+  "displayName": "SSH Ops",
+  "version": "0.1.0",
+  "description": "Interactive SSH terminal, SFTP file manager, port forwarding, session logs, and multi-engine database workbench for Antigravity.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the SSH Terminal panel and check active server connections",
+    "Inspect disk usage, memory, and recent systemd errors on the active SSH server",
+    "Open the SSH Ops Workbench to manage servers, groups, and encrypted backups"
+  ]
+}
