@@ -20,7 +20,7 @@ export class OperatorApprovalGate {
    */
   constructor({ ttlMs = DEFAULT_APPROVAL_TTL_MS } = {}) {
     this.ttlMs = ttlMs;
-    /** approvalId -> { id, toolName, callId, reason, createdAt, expiresAt, resolve, timer } */
+    /** approvalId -> { id, toolName, callId, reason, createdAt, expiresAt, finish, timer } */
     this.pending = new Map();
   }
 
@@ -68,6 +68,7 @@ export class OperatorApprovalGate {
         reason: String(reason ?? ""),
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + this.ttlMs).toISOString(),
+        timer,
         finish
       });
     });

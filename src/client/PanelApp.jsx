@@ -1,9 +1,10 @@
+import { startPoll } from "./poll.js";
 /**
  * Antigravity `aux_pane` MCP App view (`ui://ssh-ops/panel.html`).
  *
  * Hosts the full interactive SSH workspace (Terminal / SFTP / Tunnels / Logs /
  * Database) plus an operator ApprovalBanner, per-conversation SSH target
- * binding (sourced from lifecycle hooks), and toolbar conversation-context sync.
+ * binding based on the current Antigravity window.
  */
 import * as React from "react";
 import { useMcpHost } from "./useMcpHost.js";
@@ -24,33 +25,6 @@ const shellStyles = {
     background: "var(--dsw-alias-bg-layer-1, #14181d)",
     color: "var(--dsw-alias-label-primary, #d7dbe2)"
   },
-  bar: {
-    flex: "none",
-    display: "flex",
-    alignItems: "center",
-    gap: 6,
-    padding: "4px 8px",
-    borderBottom: "1px solid var(--dsw-alias-border-l3, #262b33)",
-    background: "var(--dsw-alias-bg-layer-2, #1b2028)"
-  },
-  convLabel: {
-    flex: "none",
-    fontSize: 11,
-    color: "var(--dsw-alias-label-secondary, #9aa3af)"
-  },
-  convSelect: {
-    minWidth: 0,
-    maxWidth: 260,
-    flex: "0 1 240px",
-    background: "var(--dsw-alias-bg-layer-1, #14181d)",
-    color: "var(--dsw-alias-label-primary, #d7dbe2)",
-    border: "1px solid var(--dsw-alias-border-l4, #3a4250)",
-    borderRadius: 5,
-    padding: "2px 6px",
-    fontSize: 11,
-    outline: "none",
-    cursor: "pointer"
-  },
   body: {
     flex: 1,
     minHeight: 0,
@@ -67,50 +41,29 @@ const shellStyles = {
   }
 };
 
-function formatConversationLabel(item) {
-  const shortId = item.conversationId.slice(0, 8);
-  const prefix = item.pinnedConnectionId ? "📌 " : "";
-  const title = item.title ? item.title.slice(0, 26) : shortId;
-  return item.title ? `${prefix}${title} (${shortId})` : `${prefix}${shortId}`;
-}
-
 export function PanelApp() {
   useLanguage();
   const { ready, error, api, credentials, toolResult } = useMcpHost("SSH Terminal");
-  const [conversations, setConversations] = useState([]);
-  const [latestConversationId, setLatestConversationId] = useState(null);
-  const [manualConversationId, setManualConversationId] = useState(null);
-
-  const toolConversationId = typeof toolResult?.conversationId === "string" && toolResult.conversationId.length > 0
-    ? toolResult.conversationId
-    : null;
-
-  const activeConversationId = manualConversationId ?? toolConversationId ?? latestConversationId ?? undefined;
-
+  const [polledConversationId, setPolledConversationId] = useState(undefined);
+  const [conversationResolved, setConversationResolved] = useState(false);
+  const toolConversationId = typeof toolResult?.conversationId === "string" && toolResult.conversationId.trim().length > 0
+    ? toolResult.conversationId.trim()
+    : undefined;
+  const activeConversationId = toolConversationId ?? polledConversationId;
   useEffect(() => {
+    if (!ready || !api) return;
     if (toolConversationId) {
-      setManualConversationId(null);
+      setConversationResolved(true);
+      return;
     }
-  }, [toolConversationId]);
-
-  useEffect(() => {
-    if (!ready || !api?.conversationList) return;
-    let alive = true;
-    const poll = async () => {
-      try {
-        const res = await api.conversationList();
-        if (!alive) return;
-        setLatestConversationId(res?.latestConversationId ?? null);
-        setConversations(Array.isArray(res?.conversations) ? res.conversations : []);
-      } catch {}
-    };
-    void poll();
-    const timer = setInterval(poll, 3000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [ready, api]);
+    return startPoll(async signal => {
+      const current = await api.call("currentConversation").catch(() => null);
+      if (!signal.aborted) {
+        setPolledConversationId(current?.conversationId || undefined);
+        setConversationResolved(true);
+      }
+    }, 1200);
+  }, [ready, api, toolConversationId]);
 
   if (error) {
     return (
@@ -120,7 +73,7 @@ export function PanelApp() {
     );
   }
 
-  if (!ready || !api) {
+  if (!ready || !api || !conversationResolved) {
     return (
       <div style={shellStyles.root}>
         <div style={shellStyles.status}>{t("正在加载 SSH 终端…")}</div>
@@ -128,34 +81,18 @@ export function PanelApp() {
     );
   }
 
-  const showConversationSelector = conversations.length > 1;
+  const viewId = activeConversationId ? `conv:${activeConversationId}` : "default";
 
   return (
     <div style={shellStyles.root}>
-      {showConversationSelector && (
-        <div style={shellStyles.bar}>
-          <span style={shellStyles.convLabel}>{t("绑定对话")}</span>
-          <select
-            style={shellStyles.convSelect}
-            value={activeConversationId ?? ""}
-            aria-label={t("选择要绑定 SSH 目标的对话")}
-            onChange={(e) => setManualConversationId(e.target.value || null)}
-          >
-            {conversations.map((item) => (
-              <option key={item.conversationId} value={item.conversationId}>
-                {formatConversationLabel(item)}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
-
       <ApprovalBanner api={api} />
 
       <div style={shellStyles.body}>
         <SshPanel
           api={api}
           credentials={credentials}
+          viewId={viewId}
+          autoAdopt={false}
           conversationId={activeConversationId}
           openRequest={toolResult}
         />

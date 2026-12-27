@@ -1,3 +1,7 @@
+import type { ExecPolicyMethods } from "./exec-policy.js";
+import type { ConnectionLifecycleMethods } from "./connection-lifecycle.js";
+import type { DirectoryTransferMethods } from "./directory-transfers.js";
+import type { AgentUploadMethods } from "./agent-uploads.js";
 // Types for the runtime composition in src/index.js. No runtime import cycle.
 import type { SshOpsService } from "../index.js";
 import type { RemoteWorkspaceMethods } from "./workspace.js";
@@ -12,16 +16,14 @@ import type { SessionLogMethods } from "./session-logs.js";
 
 declare module "../index.js" {
   interface SshOpsService {
-    streamUploads?: Map<string, Set<{ cancel(reason: unknown): void }>>;
-    downloadVerifications?: Map<string, { connectionId: string; bytes: number; total: number }>;
     operatorApprovalTtlMs?: number;
     assertRemoteWorkspaceTarget: RemoteWorkspaceMethods["assertRemoteWorkspaceTarget"];
     remoteWorkspacePromptFor: RemoteWorkspaceMethods["remoteWorkspacePromptFor"];
     resolveCredentialAuth: ConnectionMethods["resolveCredentialAuth"];
     connectInternal: ConnectionMethods["connectInternal"];
     log: ConnectionMethods["log"];
-    closeConnectionTunnels: ConnectionMethods["closeConnectionTunnels"];
-    ensureAlive: ConnectionMethods["ensureAlive"];
+    closeConnectionTunnels: ConnectionLifecycleMethods["closeConnectionTunnels"];
+    ensureAlive: ConnectionLifecycleMethods["ensureAlive"];
     requireProfileTable: ResourceMethods["requireProfileTable"];
     requireCredentialTable: ResourceMethods["requireCredentialTable"];
     profileConnect: ResourceMethods["profileConnect"];
@@ -30,16 +32,22 @@ declare module "../index.js" {
     resolveExecPolicy: SettingsMethods["resolveExecPolicy"];
     openSession: TerminalMethods["openSession"];
     closeSession: TerminalMethods["closeSession"];
-    disconnect: TerminalMethods["disconnect"];
+    disconnect: ConnectionLifecycleMethods["disconnect"];
     appendSessionOutput: TerminalMethods["appendSessionOutput"];
     fallbackPrompt: TerminalMethods["fallbackPrompt"];
     recordExit: TerminalMethods["recordExit"];
     rememberExit: TerminalMethods["rememberExit"];
+    authorizeExec: ExecPolicyMethods["authorizeExec"];
+    prepareTerminalInput: ExecPolicyMethods["prepareTerminalInput"];
+    attachTransportHandlers: ConnectionLifecycleMethods["attachTransportHandlers"];
+    connectClient: ConnectionMethods["connectClient"];
+    ensureRemoteDir: DirectoryTransferMethods["ensureRemoteDir"];
+    sftpUploadLocalFile: AgentUploadMethods["sftpUploadLocalFile"];
     consumeOperatorApproval: BatchMethods["consumeOperatorApproval"];
     collectExecOutput: ExecMethods["collectExecOutput"];
     execRawOnClient: ExecMethods["execRawOnClient"];
     resolveLoginShell: ExecMethods["resolveLoginShell"];
-    updateInputMirror: ExecMethods["updateInputMirror"];
+    updateInputMirror: ExecPolicyMethods["updateInputMirror"];
     resolveConnection: ExecMethods["resolveConnection"];
     requireSftp: SftpMethods["requireSftp"];
     sftpDeadline: SftpMethods["sftpDeadline"];
@@ -61,3 +69,7 @@ declare module "./exec.js" { interface ExecMethods extends SshOpsService {} }
 declare module "./sftp.js" { interface SftpMethods extends SshOpsService {} }
 declare module "./tunnels.js" { interface TunnelMethods extends SshOpsService {} }
 declare module "./session-logs.js" { interface SessionLogMethods extends SshOpsService {} }
+declare module "./agent-uploads.js" { interface AgentUploadMethods extends SshOpsService {} }
+declare module "./directory-transfers.js" { interface DirectoryTransferMethods extends SshOpsService {} }
+declare module "./connection-lifecycle.js" { interface ConnectionLifecycleMethods extends SshOpsService {} }
+declare module "./exec-policy.js" { interface ExecPolicyMethods extends SshOpsService {} }

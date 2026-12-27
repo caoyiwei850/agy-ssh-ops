@@ -20,6 +20,7 @@ function nodeFlags(flags) {
   const read = (flags & FXF.READ) !== 0;
   const write = (flags & FXF.WRITE) !== 0;
   if (!write) return "r";
+  if ((flags & FXF.EXCL) && (flags & FXF.CREAT)) return "wx";
   if (flags & FXF.APPEND) return read ? "a+" : "a";
   if (read) return (flags & FXF.CREAT) ? "r+" : "r+";
   if ((flags & FXF.CREAT) && (flags & FXF.TRUNC)) return "w";

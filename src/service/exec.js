@@ -13,7 +13,6 @@ import {
 } from "../network-cli.js";
 import { randomUUID } from "node:crypto";
 import { noConnectionGuidance } from "../agent-connect.js";
-import { assessShellCommand, CATEGORY_DELETE_FILES } from "../safety.js";
 import {
   EXEC_CWD_ERROR_PREFIX,
   buildCwdAwareCommand,
@@ -21,29 +20,14 @@ import {
   extractExecCwd,
   posixLoginShell
 } from "../exec-cwd.js";
-import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from "../trash.js";
+import { parseTrashOutput } from "../trash.js";
 import { redactForModel } from "../redact.js";
-import { processTerminalInput } from "../terminal-input.js";
 import { fail } from "../envelope.js";
-import { POLICY_NOTICE_PREFIX } from "../policy-messages.js";
 import { currentToolConversationId } from "../tools/conversation.js";
 import { t } from "../i18n/core.js";
 import { appendCapped, tailCapped, normalizeTerminalEol } from "./shared.js";
 
 export class ExecMethods {
-  // ── Agent-facing helpers (called directly by tools, not over the wire) ────
-
-  /**
-   * Run one command over a dedicated exec channel on a connection. The
-   * command line and its output are ALSO appended to the connection's shell
-   * session buffers (if any), so the panel shows what the agent did.
-   */
-
-  /**
-   * Run one command over a dedicated exec channel. No policy gate and no
-   * terminal mirror: used by the batch channel, where the operator already
-   * confirmed the command against a chosen server list. Returns raw output.
-   */
   /**
    * Open one non-interactive exec channel and collect stdout/stderr until the
    * channel closes or the timeout fires (then the channel is closed and the
@@ -136,34 +120,9 @@ export class ExecMethods {
   }
 
   async execOnConnection(connectionId, command, timeoutMs = 30000, _retried = false, approvalToken) {
-    const policy = this.resolveExecPolicy(connectionId);
-    const decision = assessShellCommand(command, policy);
-    let trashScript = null;
-    if (!decision.ok) {
-      // A simple, fully-literal rm/unlink/rmdir is executed as the reversible
-      // trash move, never as a real deletion — whether the operator approved
-      // the ask or no approval exists at all. Real `rm` only ever happens
-      // when the operator types it in their own terminal.
-      if (decision.category === CATEGORY_DELETE_FILES) {
-        const parsed = parseSimpleDeleteCommand(command);
-        if (parsed) trashScript = buildTrashCommand(parsed.targets);
-      }
-      // The tools/pre-execute gate asked through the host approval channel
-      // and, on "allow", recorded a voucher for THIS call. It is consumed
-      // here exactly once and only for the same connection+command. Without
-      // a valid grant the command stays blocked — as a structured result,
-      // with no queue: the ask suspends the tool call itself, so there is
-      // nothing left for a panel to approve after the fact.
-      if (!(approvalToken !== undefined && this.consumeOperatorApproval(approvalToken, connectionId, command))) {
-        return this.blockedExecResult(connectionId, command, t(decision.category ?? decision.reason), policy);
-      }
-      if (trashScript) {
-        // Approved simple delete: the reversible trash move is what actually
-        // runs on the exec channel; the agent sees its output like any exec.
-        return await this.runPreparedExec(connectionId, trashScript, command, true, timeoutMs);
-      }
-      // Approved non-trash command: fall through and run it as written.
-    }
+    const grant = this.authorizeExec(connectionId, command, approvalToken);
+    if (grant.blocked) return grant;
+    if (grant.trashScript) return this.runPreparedExec(connectionId, grant.trashScript, command, true, timeoutMs);
     // Network-CLI routing (#33): a connection whose exec probe timed out
     // without a byte back has no POSIX exec channel (VRP, Comware, IOS…).
     // Type the command into the already-open interactive terminal and
@@ -179,6 +138,31 @@ export class ExecMethods {
     const result = await this.runPreparedExec(connectionId, command, command, false, timeoutMs);
     if (conn && result.ok && !result.value.timedOut) conn.execStalled = false;
     return result;
+  }
+
+  /**
+   * Resolve which live PTY sessions on `conn` belong to the calling
+   * conversation. Keeps isolated per-conversation windows completely separate:
+   * - If `conversationId` is present and matches owned session(s), target only those.
+   * - If `conversationId` is present with no owner match, only fall back when
+   *   there is a single unowned live session (legacy single-window usage).
+   * - If `conversationId` is absent, target unowned live sessions (or all
+   *   live sessions when every session is owned).
+   */
+  targetSessionsForConnection(conn, conversationId = currentToolConversationId()) {
+    const live = [...conn.sessions]
+      .map((id) => this.sessions.get(id))
+      .filter((s) => s !== undefined && s.exited === null);
+    if (live.length === 0) return [];
+    if (conversationId !== undefined) {
+      const owned = live.filter((s) => s.ownerConversationId === conversationId);
+      if (owned.length > 0) return owned;
+      const unowned = live.filter((s) => !s.ownerConversationId);
+      if (live.length === 1 && unowned.length === 1) return unowned;
+      return [];
+    }
+    const unowned = live.filter((s) => !s.ownerConversationId);
+    return unowned.length > 0 ? unowned : live;
   }
 
   /**
@@ -358,14 +342,12 @@ export class ExecMethods {
     const warning = execEchoWarning(cwd);
     const display = normalizeTerminalEol(`${warning ? `${warning}\n` : ""}$ ${displayCommand}\n${stdout}${stderr.length > 0 ? stderr : ""}`)
       .replace(/(?:\r\n)+$/, "");
-    for (const sessionId of conn.sessions) {
-      const session = this.sessions.get(sessionId);
-      if (session && session.exited === null) {
-        const prompt = session.lastPrompt ?? this.fallbackPrompt(conn);
-        // exec() is a separate non-interactive SSH channel. It never makes
-        // the PTY shell emit a prompt, so restore the last real prompt here.
-        this.appendSessionOutput(session, `${display}\r\n${prompt}`, { capture: false, observePrompt: false });
-      }
+    const targets = this.targetSessionsForConnection(conn);
+    for (const session of targets) {
+      const prompt = session.lastPrompt ?? this.fallbackPrompt(conn);
+      // exec() is a separate non-interactive SSH channel. It never makes
+      // the PTY shell emit a prompt, so restore the last real prompt here.
+      this.appendSessionOutput(session, `${display}\r\n${prompt}`, { capture: false, observePrompt: false });
     }
     const value = {
       exitCode: state.exitCode,
@@ -390,37 +372,6 @@ export class ExecMethods {
     return { ok: true, value };
   }
 
-  /**
-   * Build the ssh_exec result for a blocked destructive command that carried
-   * no valid operator approval voucher. Since the ask flow replaced the
-   * confirmation cards this is a pure deny path — nothing is queued anywhere;
-   * the agent is expected to stop retrying and let the operator act.
-   */
-  blockedExecResult(connectionId, command, reason, policy = null) {
-    const now = new Date().toISOString();
-    return {
-      blocked: true,
-      value: {
-        exitCode: null,
-        stdout: "",
-        stderr: "",
-        cwd: null,
-        commandId: "(blocked)",
-        startedAt: now,
-        finishedAt: now,
-        durationMs: 0,
-        truncated: false,
-        timedOut: false,
-        blocked: true,
-        reason,
-        command,
-        // The tier that produced this rejection, so the agent can tell the
-        // operator what to relax instead of retrying blindly.
-        ...(policy ? { policy: policy.mode, policySource: policy.source } : {})
-      }
-    };
-  }
-
   /** Send raw input into every live shell session of a connection. */
   writeToConnection(connectionId, input) {
     const conn = this.connections.get(connectionId);
@@ -428,11 +379,14 @@ export class ExecMethods {
     // The tier resolves per connection, not per session: every shell of this
     // server shares the same gate.
     const policy = this.resolveExecPolicy(connectionId);
+    const targets = this.targetSessionsForConnection(conn);
+    if (targets.length === 0) {
+      return { ok: false, error: fail("no-session", t("当前对话还没有打开该服务器的独立终端，请先在右侧 SSH 终端面板打开该服务器后再使用 ssh_write。")) };
+    }
     let written = 0;
     let blockedReason = null;
-    for (const sessionId of conn.sessions) {
-      const session = this.sessions.get(sessionId);
-      if (session && session.exited === null && session.stream !== null) {
+    for (const session of targets) {
+      if (session.stream !== null) {
         try {
           const guarded = this.prepareTerminalInput(session, input, policy);
           if (guarded.forwarded) session.stream.write(guarded.forwarded);
@@ -445,45 +399,11 @@ export class ExecMethods {
     return { ok: true, value: { written } };
   }
 
-  /** Add a local policy notice to the same buffer rendered by the terminal. */
-  appendTerminalNotice(session, message) {
-    this.appendSessionOutput(session, `\r\n\x1b[33m${t(POLICY_NOTICE_PREFIX)} ${message}\x1b[0m\r\n`);
-  }
-
-  /**
-   * Preserve normal terminal editing, but submit a line only after host-side
-   * policy approval. A denied line is cleared with Ctrl-U before the shell can
-   * execute it. History navigation and tab completion fail closed as well.
-   */
-  prepareTerminalInput(session, text, policy = null) {
-    session.inputRevision = (session.inputRevision ?? 0) + 1;
-    const { forwarded, blockedReason } = processTerminalInput(session, text, (line) => assessShellCommand(line, policy ?? undefined));
-    if (blockedReason !== null) this.appendTerminalNotice(session, blockedReason);
-    return { forwarded, blockedReason };
-  }
-
-  /**
-   * Keep the local input-line mirror in sync with raw operator input written
-   * directly to the PTY (the interactive browser terminal path). The agent's
-   * prepareTerminalInput() gate relies on this mirror; without syncing it
-   * here, a human-typed destructive line would be invisible to the gate and a
-   * later agent-driven Enter could submit it. Mirrors the per-char tracking of
-   * prepareTerminalInput but never blocks or rewrites — the operator is trusted
-   * on this path, only the mirror is kept honest.
-   */
-  updateInputMirror(session, text) {
-    session.inputRevision = (session.inputRevision ?? 0) + 1;
-    if (typeof text !== "string") return;
-    if (session.inputLine === undefined) session.inputLine = "";
-    if (session.inputKnown === undefined) session.inputKnown = true;
-    processTerminalInput(session, text, null);
-  }
-
   /** Current buffered text of a connection's first live shell session. */
   readConnectionOutput(connectionId, mode) {
     const conn = this.connections.get(connectionId);
     if (conn === void 0) return { ok: false, error: fail("no-connection", `connection "${connectionId}" does not exist`) };
-    const first = [...conn.sessions].map((id) => this.sessions.get(id)).find((s) => s !== void 0 && s.exited === null);
+    const first = this.targetSessionsForConnection(conn)[0];
     if (first === void 0) {
       return { ok: true, value: { data: "", hasSession: false, truncated: false, redacted: false } };
     }

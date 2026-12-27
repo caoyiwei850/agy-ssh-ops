@@ -1,3 +1,4 @@
+import { startPoll } from "./poll.js";
 import { confirmAction } from "./confirm-action.js";
 /**
  * Remote file manager tab: browse the connected server's filesystem over
@@ -9,8 +10,7 @@ import { favoritesKey, readFavorites, writeFavorites, toggleFavorite } from "./s
 import { t } from "../i18n/core.js";
 import { searchRemoteFiles } from "./remote-file-search.js";
 import { transferCenter } from "./transfer-center.js";
-import { streamDownload } from "./stream-download.js";
-import { checkpointDestination, checkpointFile, createDownloadCheckpoint, listDownloadCheckpoints, withDownloadLock } from "./download-checkpoints.js";
+import { listDownloadCheckpoints } from "./download-checkpoints.js";
 const { useEffect, useState } = React;
 import { dirnameOf, formatSize, joinPath, nextUploadName } from "./files/helpers.js";
 import { filesStyles } from "./files/styles.js";
@@ -63,7 +63,6 @@ export function SshFiles({ api, connectionId, serverLabel, onCd, initialPath = "
     return () => document.removeEventListener("pointerdown", dismiss);
   }, []);
   const [agentTasks, setAgentTasks] = useState([]);
-  const [persistDownloads, setPersistDownloads] = useState(false);
   const [checkpoints, setCheckpoints] = useState([]);
   const controllers = React.useRef(new Map());
   const uploadController = React.useRef(null);
@@ -93,20 +92,13 @@ export function SshFiles({ api, connectionId, serverLabel, onCd, initialPath = "
   useEffect(() => () => uploadController.current?.abort(), [connectionId]);
   useEffect(() => { searchController.current?.abort(); searchController.current = null; setSearchState(null); }, [connectionId]);
   useEffect(() => {
-    let active = true;
     setAgentTasks([]);
-    if (!transferOpen || typeof api.sftpTransferList !== "function") return () => { active = false; };
-    let pending = false;
-    const refresh = async () => {
-      if (pending) return;
-      pending = true;
-      try { const result = await api.sftpTransferList(); if (active) setAgentTasks(result.transfers ?? []); }
-      catch { /* Older hosts may not expose the all-server registry. */ }
-      finally { pending = false; }
-    };
-    void refresh();
-    const timer = setInterval(refresh, 1500);
-    return () => { active = false; clearInterval(timer); };
+    if (!transferOpen || typeof api.sftpTransferList !== "function") return;
+    return startPoll(async signal => {
+      const result = await api.sftpTransferList();
+      if (!signal.aborted) setAgentTasks(result.transfers ?? []);
+      return result.transfers?.length > 0;
+    }, 1500, { idleMax: 4500 });
   }, [api, transferOpen]);
 
   const refreshCheckpoints = async () => {
@@ -121,71 +113,6 @@ export function SshFiles({ api, connectionId, serverLabel, onCd, initialPath = "
   useEffect(() => {
     if (transferOpen) void refreshCheckpoints();
   }, [transferOpen]);
-
-  const fetchVerifiedDownload = async (query, task, signal) => {
-    const id = globalThis.crypto?.randomUUID?.();
-    if (!id) return fetch(`/ssh-ops/stream/file?${query}`, { signal });
-    query.set("verificationId", id);
-    const status = new URLSearchParams({ connectionId: query.get("connectionId"), id });
-    const pollController = new AbortController();
-    let pending = false;
-    updateTask(task, { verification: null });
-    const timer = setInterval(async () => {
-      if (pending) return;
-      pending = true;
-      try {
-        const response = await fetch(`/ssh-ops/stream/verification?${status}`, { signal: pollController.signal });
-        if (!response.ok) return;
-        const verification = await response.json();
-        if (!pollController.signal.aborted) updateTask(task, { verification });
-      } catch { /* The progress endpoint is optional for the download. */ }
-      finally { pending = false; }
-    }, 400);
-    try {
-      return await fetch(`/ssh-ops/stream/file?${query}`, { signal });
-    } finally {
-      clearInterval(timer);
-      pollController.abort();
-    }
-  };
-
-  const resumeCheckpoint = async (checkpoint) => {
-    if (!connectionId || checkpoint.identity !== favoritesStorageKey || typeof globalThis.showSaveFilePicker !== "function") return;
-    let destination;
-    try { destination = await globalThis.showSaveFilePicker({ suggestedName: checkpoint.path.split("/").pop() || "download" }); }
-    catch (err) { if (err?.name !== "AbortError") setError(err?.message ?? String(err)); return; }
-    const controller = new AbortController();
-    const task = addTask({ name: checkpoint.path.split("/").pop(), kind: "download", checkpointId: checkpoint.id, status: "running", sent: checkpoint.offset, total: checkpoint.total, cancellable: true, resuming: true });
-    controllers.current.set(task, controller);
-    try {
-      await withDownloadLock(checkpoint.id, async () => {
-        const prefix = await checkpointFile(checkpoint.id);
-        const makeRequest = async (offset, expectedSha256) => {
-          updateTask(task, { resuming: true, speed: 0 });
-          const query = new URLSearchParams({ connectionId, path: checkpoint.path, verify: "sha256", offset: String(offset), expectedSha256 });
-          const response = await fetchVerifiedDownload(query, task, controller.signal);
-          updateTask(task, { resuming: false });
-          return response;
-        };
-        const response = await makeRequest(prefix.size, checkpoint.digest);
-        if (!response.ok || response.headers.get("x-content-sha256") !== checkpoint.digest) {
-          await response.body?.cancel().catch(() => {});
-          throw new Error(t("远程文件已变化或无法续传"));
-        }
-        updateTask(task, { resuming: false });
-        const startedAt = Date.now();
-        await streamDownload(response, checkpointDestination(checkpoint.id, destination, controller.signal, checkpoint.digest), controller.signal, (sent, total) => {
-          const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.001);
-          updateTask(task, { sent, total, speed: (sent - prefix.size) / elapsed });
-        }, makeRequest, prefix);
-      });
-      updateTask(task, { status: "done" });
-    } catch (err) {
-      const cancelled = controller.signal.aborted || err?.name === "AbortError";
-      updateTask(task, { status: cancelled ? "cancelled" : "failed", error: cancelled ? "" : (err?.message ?? String(err)) });
-      if (!cancelled) setError(err?.message ?? String(err));
-    } finally { controllers.current.delete(task); void refreshCheckpoints(); }
-  };
 
   const runSearch = async () => {
     if (!searchQuery.trim()) return;
@@ -281,75 +208,39 @@ export function SshFiles({ api, connectionId, serverLabel, onCd, initialPath = "
   const download = async (entry) => {
     const target = entry || selected;
     if (!target) return;
-    if (!api.supportsLocalTransfer && typeof globalThis.showSaveFilePicker === "function") {
-      let handle;
-      try { handle = await globalThis.showSaveFilePicker({ suggestedName: target.name }); }
-      catch (err) { if (err?.name !== "AbortError") setError(err?.message ?? String(err)); return; }
-      const controller = new AbortController();
-      const task = addTask({ name: target.name, kind: "download", status: "running", sent: 0, total: target.size, cancellable: true, verifying: true });
-      controllers.current.set(task, controller);
-      setError(null);
-      try {
-        const query = new URLSearchParams({ connectionId, path: joinPath(cwd, target.name), verify: "sha256" });
-        const response = await fetchVerifiedDownload(query, task, controller.signal);
-        const startedAt = Date.now();
-        updateTask(task, { verifying: false });
-        let destination = handle;
-        let checkpoint;
-        if (persistDownloads) {
-          const digest = response.headers.get("x-content-sha256");
-          const totalHeader = response.headers.get("x-file-size");
-          const total = Number(totalHeader);
-          if (!response.ok || !favoritesStorageKey || !/^[0-9a-f]{64}$/.test(digest ?? "") || !totalHeader || !/^\d+$/.test(totalHeader) || !Number.isSafeInteger(total) || total < 0) {
-            await response.body?.cancel().catch(() => {});
-            throw new Error(t("无法创建可恢复的下载任务"));
-          }
-          checkpoint = await createDownloadCheckpoint({ identity: favoritesStorageKey, path: joinPath(cwd, target.name), digest, total });
-          destination = checkpointDestination(checkpoint.id, handle, controller.signal, checkpoint.digest);
-        }
-        const perform = () => streamDownload(response, destination, controller.signal, (sent, total) => {
-          const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.001);
-          updateTask(task, { sent, total, speed: sent / elapsed });
-        }, async (offset, expectedSha256) => {
-          updateTask(task, { verifying: true, resuming: true });
-          const next = new URLSearchParams({ connectionId, path: joinPath(cwd, target.name), verify: "sha256", offset: String(offset), expectedSha256 });
-          const response = await fetchVerifiedDownload(next, task, controller.signal);
-          updateTask(task, { verifying: false, resuming: false });
-          return response;
-        });
-        if (checkpoint) await withDownloadLock(checkpoint.id, perform);
-        else await perform();
-        updateTask(task, { status: "done" });
-      } catch (err) {
-        const cancelled = controller.signal.aborted || err?.name === "AbortError";
-        updateTask(task, { status: cancelled ? "cancelled" : "failed", error: cancelled ? "" : (err?.message ?? String(err)) });
-        if (!cancelled) setError(err?.message ?? String(err));
-      } finally { controllers.current.delete(task); void refreshCheckpoints(); }
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    const task = addTask({ name: target.name, kind: "download", status: "running" });
-    try {
-      const value = await api.sftpReadFile(connectionId, joinPath(cwd, target.name));
-      if (value.truncated) {
-        throw new Error(t(`文件超过读取上限（${value.bytes} 字节），未下载`));
+    let destination;
+    if (typeof globalThis.showSaveFilePicker === "function") {
+      try { destination = await globalThis.showSaveFilePicker({ suggestedName: target.name }); }
+      catch (err) {
+        if (err.name === "AbortError") return;
+        // Cross-origin MCP frames can expose the picker but deny access.
+        if (err.name !== "SecurityError") { setError(err.message); return; }
       }
-      // browser download
-      const blob = new Blob([value.data], { type: "application/octet-stream" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = target.name;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    if (connectionRef.current !== connectionId) return;
+    const controller = new AbortController();
+    const task = addTask({ name: target.name, kind: "download", status: "running", sent: 0, total: target.size, cancellable: true });
+    controllers.current.set(task, controller);
+    setError(null);
+    const started = Date.now();
+    try {
+      const blob = await api.sftpDownloadFile(connectionId, joinPath(cwd, target.name), destination, (sent, total) => {
+        updateTask(task, { sent, total, speed: sent * 1000 / Math.max(Date.now() - started, 1) });
+      }, controller.signal);
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = target.name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      }
       updateTask(task, { status: "done" });
     } catch (err) {
-      updateTask(task, { status: "failed", error: err?.message ?? String(err) });
-      setError(err?.message ?? String(err));
-    } finally {
-      setBusy(false);
-    }
+      const cancelled = controller.signal.aborted || err.name === "AbortError";
+      updateTask(task, { status: cancelled ? "cancelled" : "failed", error: cancelled ? null : err.message });
+      if (!cancelled && connectionRef.current === connectionId) setError(err.message);
+    } finally { controllers.current.delete(task); }
   };
 
   const upload = async (fileList) => {
@@ -363,6 +254,7 @@ export function SshFiles({ api, connectionId, serverLabel, onCd, initialPath = "
     let total = files.reduce((sum, file) => sum + file.size, 0);
     const task = addTask({ name: files.length === 1 ? files[0].name : t(`${files.length} 个文件`), kind: "upload", status: "running", sent: 0, total, cancellable: true });
     controllers.current.set(task, controller);
+    const started = Date.now();
     let completedBytes = 0;
     let skipped = 0;
     let changed = false;
@@ -430,27 +322,28 @@ export function SshFiles({ api, connectionId, serverLabel, onCd, initialPath = "
             if (action === "skip") {
               skipped++;
               total -= file.size;
-              updateTask(task, { skipped, total, sent: completedBytes, writing: false });
+              updateTask(task, { skipped, total, sent: completedBytes, writing: false, cancellable: true });
               break;
             }
             overwrite = action === "overwrite";
             if (!overwrite) name = nextUploadName(originalName, items);
           }
           const remotePath = joinPath(dir, name);
-          updateTask(task, { current: name, sent: completedBytes, writing: false });
+          updateTask(task, { current: name, sent: completedBytes, writing: false, cancellable: true });
           try {
             await api.sftpUploadFile(connectionId, remotePath, file, (sent) => {
-              updateTask(task, { current: name, sent: completedBytes + sent, writing: sent >= file.size });
+              updateTask(task, { current: name, sent: completedBytes + sent, speed: (completedBytes + sent) * 1000 / Math.max(Date.now() - started, 1), writing: sent >= file.size, cancellable: sent < file.size });
             }, signal, { overwrite });
           } catch (error) {
             if (error?.code !== "target-exists") throw error;
             items = await list(dir, true);
+            if (!items.has(name)) throw error;
             continue;
           }
           items.set(name, { isDirectory: false });
           changed = true;
           completedBytes += file.size;
-          updateTask(task, { sent: completedBytes, writing: false });
+          updateTask(task, { sent: completedBytes, writing: false, cancellable: true });
           break;
         }
       }
@@ -738,11 +631,7 @@ export function SshFiles({ api, connectionId, serverLabel, onCd, initialPath = "
       checkpoints={checkpoints}
       agentTasks={agentTasks}
       agentActionId={agentActionId}
-      favoritesStorageKey={favoritesStorageKey}
-      persistDownloads={persistDownloads}
-      setPersistDownloads={setPersistDownloads}
       onClearFinished={center.clearFinished}
-      onResumeCheckpoint={resumeCheckpoint}
       onRefreshCheckpoints={refreshCheckpoints}
       onAgentTaskAction={agentTaskAction}
       onError={setError}

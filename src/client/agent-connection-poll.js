@@ -1,28 +1,20 @@
-/** Keep agent-requested connections visible even while the SSH pane is closed. */
-export function startAgentConnectionPoll(api, announce, timers = globalThis) {
-  let stopped = false;
-  let polling = false;
+import { startPoll } from "./poll.js";
+import { sshUiAnnounceAgentConnections } from "./store.js";
+import { refreshConnections } from "./panel/connections.js";
+
+// One snapshot supplies the pane, the pinned target and agent announcements.
+export function startAgentConnectionPoll(api, conversationId, pinRevision, setTarget) {
   let initialized = false;
-  const poll = async () => {
-    if (stopped || polling) return;
-    polling = true;
-    try {
-      const { connections, autoRevealSidebar = true } = await api.list({ includeSidebarPreference: true });
-      if (!stopped) {
-        // The first successful list restores existing sessions after a reload.
-        announce(connections, autoRevealSidebar && initialized);
-        initialized = true;
-      }
-    } catch {
-      // A temporarily unavailable host must not stop later polls.
-    } finally {
-      polling = false;
+  return startPoll(async signal => {
+    const revision = pinRevision.current;
+    const result = await refreshConnections(api, { conversationId, includeSidebarPreference: true }, signal);
+    if (!result || signal.aborted) return false;
+    sshUiAnnounceAgentConnections(result.connections, initialized && result.autoRevealSidebar !== false);
+    initialized = true;
+    if (conversationId && revision === pinRevision.current) {
+      setTarget(current => current?.conversationId === conversationId && current.connectionId === result.pinnedConnectionId
+        ? current : { conversationId, connectionId: result.pinnedConnectionId });
     }
-  };
-  void poll();
-  const timer = timers.setInterval(poll, 2500);
-  return () => {
-    stopped = true;
-    timers.clearInterval(timer);
-  };
+    return result.connections.length > 0;
+  }, 2500, { idleMax: 5000 });
 }

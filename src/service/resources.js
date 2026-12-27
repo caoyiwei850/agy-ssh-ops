@@ -433,7 +433,7 @@ export class ResourceMethods {
     }
   }
 
-  async profileConnect(request, diagnostic) {
+  async profileConnect(request, diagnostic, activate = true) {
     try {
       const record = this.requireProfileTable().get(request.profileId);
       if (record === undefined) return { ok: false, error: fail("no-profile", `SSH resource "${request.profileId}" does not exist`) };
@@ -501,7 +501,7 @@ export class ResourceMethods {
         ...(record.proxy ? { proxy: record.proxy, proxyRevision: record.proxyRevision } : {}),
         ...(request.proxyJumpProfileIds ? { jumpOverride: configuredHops } : {}),
         ...(proxyJump.length > 0 ? { proxyJump } : {})
-      }, request.profileId, diagnostic);
+      }, request.profileId, diagnostic, activate);
     } catch (error) {
       return { ok: false, error: fail("profile-connect-failed", error.message) };
     }

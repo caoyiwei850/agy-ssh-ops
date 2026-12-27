@@ -112,7 +112,7 @@ export async function createAgySshOpsMcpServer({
   service.ctx.provide("approval", approvalGate);
 
   const server = new Server(
-    { name: "agy-ssh-ops", version: "0.1.0" },
+    { name: "agy-ssh-ops", version: "0.2.0" },
     {
       capabilities: {
         tools: { listChanged: true },
@@ -188,7 +188,17 @@ export async function createAgySshOpsMcpServer({
     throw new Error(`Unknown resource URI: ${uri}`);
   });
 
+  service.nativeEpoch = 0;
+  service.nativePending = 0;
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    // Any MCP tool may adopt a native connection. Relinquish exclusive ownership.
+    service.nativeEpoch++;
+    service.nativePending++;
+    try { return await dispatch(request, extra); }
+    finally { service.nativePending--; }
+  });
+
+  async function dispatch(request, extra) {
     const name = request.params?.name;
     const rawArgs = request.params?.arguments ?? {};
     const conversationId = typeof rawArgs._conversation_id === "string" && rawArgs._conversation_id.trim().length > 0
@@ -251,9 +261,11 @@ export async function createAgySshOpsMcpServer({
       signal: extra?.signal,
       conversationId
     });
-  });
+  }
 
   const dispose = async () => {
+    try { await service.__standaloneWindow?.close(); } catch {}
+    service.__standaloneWindow = null;
     approvalGate.dispose();
     await service.dispose();
   };

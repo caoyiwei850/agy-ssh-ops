@@ -183,6 +183,36 @@ export function adoptIntoView(viewId, connections) {
   setView(viewId, { connectionIds, activeConnectionId: connectionIds[0] ?? null });
 }
 
+/**
+ * Ensure `viewId` is initialized from persisted state when present (without
+ * overwriting live in-memory state if already hydrated).
+ */
+export function hydrateView(viewId, saved) {
+  if (views.has(viewId)) return;
+  const connectionIds = Array.isArray(saved?.connectionIds)
+    ? [...new Set(saved.connectionIds.filter((id) => typeof id === "string" && id.length > 0))]
+    : [];
+  const activeConnectionId = typeof saved?.activeConnectionId === "string" && connectionIds.includes(saved.activeConnectionId)
+    ? saved.activeConnectionId
+    : connectionIds[0] ?? null;
+  if (connectionIds.length === 0) {
+    setView(viewId, { connectionIds: [], activeConnectionId: null });
+    return;
+  }
+  for (const connectionId of connectionIds) addReference(viewId, connectionId);
+  setView(viewId, { connectionIds, activeConnectionId });
+}
+
+/** Return true if any other loaded view still displays `connectionId`. */
+export function isConnectionShownElsewhere(viewId, connectionId) {
+  const viewIds = references.get(connectionId);
+  if (!viewIds) return false;
+  for (const id of viewIds) {
+    if (id !== viewId) return true;
+  }
+  return false;
+}
+
 /** Test/plugin-teardown helper. */
 export function resetPaneSessions() {
   views.clear();

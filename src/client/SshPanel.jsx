@@ -1,3 +1,5 @@
+import { startPoll } from "./poll.js";
+import { startAgentConnectionPoll } from "./agent-connection-poll.js";
 import { confirmAction } from "./confirm-action.js";
 /**
  * The SSH workspace: connection toolbar, inner tabs (terminal / files /
@@ -29,6 +31,8 @@ import {
   claimPendingOpens,
   closeInView,
   forgetView,
+  hydrateView,
+  isConnectionShownElsewhere,
   openInView,
   paneOpenRequestsRevision,
   reconcileViews,
@@ -72,7 +76,46 @@ class TabErrorBoundary extends Component {
   }
 }
 
-export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSignal = undefined, conversationId, openRequest }) {
+const PANE_VIEWS_STORAGE_KEY = "agy-ssh-ops.pane-views.v1";
+
+function loadPersistedPaneViews() {
+  try {
+    const raw = globalThis.localStorage?.getItem?.(PANE_VIEWS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePersistedPaneView(viewId, view) {
+  if (!viewId || !viewId.startsWith("conv:")) return;
+  try {
+    const all = loadPersistedPaneViews();
+    if (!view || !Array.isArray(view.connectionIds) || view.connectionIds.length === 0) {
+      delete all[viewId];
+    } else {
+      all[viewId] = {
+        connectionIds: view.connectionIds,
+        activeConnectionId: view.activeConnectionId ?? view.connectionIds[0] ?? null
+      };
+    }
+    globalThis.localStorage?.setItem?.(PANE_VIEWS_STORAGE_KEY, JSON.stringify(all));
+  } catch {}
+}
+
+function isConnectionReferencedByOtherSavedViews(viewId, connectionId) {
+  const all = loadPersistedPaneViews();
+  for (const [key, entry] of Object.entries(all)) {
+    if (key === viewId) continue;
+    if (Array.isArray(entry?.connectionIds) && entry.connectionIds.includes(connectionId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSignal = undefined, autoAdopt = true, conversationId, openRequest }) {
   // Repaint on language change; child tabs re-render with this root.
   useLanguage();
   const ui = useSshUi();
@@ -84,11 +127,25 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   const showLogs = ui.features?.showLogs !== false;
   useEffect(() => {
     let alive = true;
-    const before = getSshUiSnapshot().features;
-    api.agentSettingsGet().then(({ features }) => {
-      if (alive && features && getSshUiSnapshot().features === before) sshUiSetFeatures(features);
-    }).catch(() => {});
-    return () => { alive = false; };
+    const syncFeatures = async () => {
+      const res = await api.agentSettingsGet().catch(() => null);
+      const features = res?.features;
+      if (!alive || !features) return;
+      const prev = getSshUiSnapshot().features;
+      if (JSON.stringify(prev) !== JSON.stringify(features)) {
+        sshUiSetFeatures(features);
+      }
+    };
+    void syncFeatures();
+    const onFocus = () => { void syncFeatures(); };
+    const onVisibility = () => { if (!document.hidden) void syncFeatures(); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [api]);
   useEffect(() => {
     const visibleTabs = { database: showDatabase, tunnels: showTunnels, snippets: showSnippets, logs: showLogs };
@@ -116,18 +173,43 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   /** Whether this mount already offered to adopt the live host connections. */
   const adoptedRef = useRef(false);
   const snippetSearchRef = useRef(null);
+  const [ownedSessions, setOwnedSessions] = useState(() => {
+    try {
+      const saved = globalThis.sessionStorage?.getItem("agy-ssh-ops.owned-sessions.v1");
+      const parsed = saved ? JSON.parse(saved) : null;
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch { return {}; }
+  });
+  const [sharedFallback, setSharedFallback] = useState({});
+  const ensuringRef = useRef(new Set());
 
-  // The workspace runs its data loops for exactly as long as it is mounted:
-  // the host (the SSH tab being the Sidebar's active tab in an expanded
-  // panel) decides visibility, and unmounting never touches the
-  // host-side connections. Style injection rides the first effect too, so the
-  // empty-state add button is styled before any terminal exists.
-  useEffect(() => {
-    ensureStyles();
-    refreshConnections(api);
-    const timer = setInterval(() => refreshConnections(api), 5000);
-    return () => clearInterval(timer);
-  }, [api]);
+  const rememberOwnedSession = (connectionId, sessionId) => {
+    setOwnedSessions((prev) => {
+      if (prev[connectionId] === sessionId) return prev;
+      const next = { ...prev, [connectionId]: sessionId };
+      try { globalThis.sessionStorage?.setItem("agy-ssh-ops.owned-sessions.v1", JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
+
+  const resolvePaneSessionId = (conn) => {
+    if (!conn || !Array.isArray(conn.sessions) || conn.sessions.length === 0) return null;
+    const owners = conn.sessionOwners ?? {};
+    if (conversationId) {
+      const ownedByConv = conn.sessions.find((id) => owners[id] === conversationId);
+      if (ownedByConv) return ownedByConv;
+    }
+    const remembered = ownedSessions[conn.connectionId];
+    if (remembered && conn.sessions.includes(remembered)) {
+      const owner = owners[remembered];
+      if (!owner || owner === conversationId) return remembered;
+    }
+    if (sharedFallback[conn.connectionId]) return conn.sessions[0];
+    if (conn.sessions.length === 1 && !owners[conn.sessions[0]]) return conn.sessions[0];
+    return null;
+  };
+
+  useEffect(() => { ensureStyles(); }, []);
 
   useEffect(() => {
     const sync = () => setCommandSnippets(loadCommandSnippets());
@@ -142,9 +224,10 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
     }).catch(() => {});
   }, [api]);
 
-  const refreshBatchTasks = async () => {
+  const refreshBatchTasks = async (signal) => {
     try {
       const { tasks } = await api.batchTaskList();
+      if (signal.aborted) return;
       setPendingBatchCount(tasks.length);
       if (tasks.length > 0) {
         const unseen = tasks.find((task) => !seenBatchIdsRef.current.has(task.batchId));
@@ -153,7 +236,8 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
           setBatchTask((current) => current ?? unseen);
         }
       }
-    } catch {}
+      return tasks.length > 0;
+    } catch { return false; }
   };
 
   const openBatchTask = async () => {
@@ -166,11 +250,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
     } catch {}
   };
 
-  useEffect(() => {
-    refreshBatchTasks();
-    const timer = setInterval(refreshBatchTasks, 1000);
-    return () => clearInterval(timer);
-  }, [api]);
+  useEffect(() => startPoll(refreshBatchTasks, 1000, { idleMax: 5000 }), [api]);
 
   // Split panes are sibling trees over one connection list, and the dock kit
   // remounts this body when the layout root turns into a split. Which servers
@@ -182,57 +262,66 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   const active = paneConnections.find((c) => c.connectionId === resolvedActiveConnectionId);
   const [conversationTarget, setConversationTarget] = useState(null);
   const [pinBusy, setPinBusy] = useState(false);
-  const [pinMenuOpen, setPinMenuOpen] = useState(false);
-  const pinButton = useRef(null);
+  const [manualPinned, setManualPinned] = useState(null);
   const pinHintId = React.useId();
   const pinRevision = useRef(0);
   const displayedConversation = useRef(conversationId);
   displayedConversation.current = conversationId;
-  const pinnedId = conversationTarget?.conversationId === conversationId ? conversationTarget?.connectionId : undefined;
+  const activePinConvId = conversationId ?? manualPinned?.conversationId;
+  const pinnedId = activePinConvId && conversationTarget?.conversationId === activePinConvId
+    ? conversationTarget?.connectionId
+    : manualPinned?.connectionId;
   const agentTargetId = pinnedId ?? ui.activeConnectionId;
   const pinnedConnection = ui.connections.find((conn) => conn.connectionId === pinnedId && conn.connected !== false);
-  const isActivePinned = pinnedId !== undefined && pinnedId === active?.connectionId;
-  const canChangePin = pinnedId !== undefined && active && !isActivePinned;
-  const pinAction = canChangePin ? t("管理对话固定目标")
-    : pinnedId === undefined ? t("将当前服务器固定到对话") : t("取消固定目标");
+  const pinned = pinnedId !== undefined;
+  const isActivePinned = pinned && active?.connectionId === pinnedId;
+  const pinReady = !!active || isActivePinned;
+  const pinAction = isActivePinned
+    ? t("取消固定当前对话目标")
+    : pinned ? t("将当前对话改绑到此服务器") : t("将当前服务器固定到当前对话");
   const pinStatus = pinnedId === undefined ? ""
-    : pinnedConnection ? t(`此对话的 Agent 目标：${pinnedConnection.name || pinnedConnection.host}`)
-      : t("此对话固定的 SSH 目标已离线。请在 SSH 终端重新选择。");
+    : pinnedConnection ? t(`已固定目标：${pinnedConnection.name || pinnedConnection.host}（切标签不影响对话）`)
+      : t("已固定的 SSH 目标已离线。请在 SSH 终端重新选择。");
   const pinHint = pinnedId !== undefined ? pinStatus
-    : active ? t("固定后，本对话中的 Agent 会继续使用这台服务器，即使你切换终端标签。")
+    : active ? t("固定后，当前对话中的 Agent 只会操作这台服务器，切换终端标签也不会跑偏。")
       : t("连接服务器后即可固定。");
 
-  useEffect(() => {
-    if (typeof conversationId !== "string" || !conversationId) return;
-    let stopped = false;
-    let pending = false;
-    const refreshTarget = async () => {
-      if (pending) return;
-      pending = true;
-      const revision = pinRevision.current;
-      try {
-        const result = await api.list({ conversationId });
-        if (!stopped && pinRevision.current === revision) {
-          setConversationTarget({ conversationId, connectionId: result.pinnedConnectionId });
-        }
-      } catch { /* Keep the last binding visible during a transient outage. */ }
-      finally { pending = false; }
-    };
-    void refreshTarget();
-    const timer = setInterval(refreshTarget, 2500);
-    return () => { stopped = true; clearInterval(timer); };
-  }, [api, conversationId]);
+  useEffect(() => startAgentConnectionPoll(api, activePinConvId, pinRevision, setConversationTarget),
+    [api, activePinConvId]);
 
-  const setPinnedTarget = async (connectionId) => {
-    setPinMenuOpen(false);
+  const togglePin = async () => {
+    if (pinBusy) return;
+    if (!pinned && (!active || active.connected === false)) return;
     pinRevision.current++;
     setPinBusy(true);
     try {
-      await api.selectConnection({ connectionId, conversationId });
-      if (displayedConversation.current === conversationId) {
-        setConversationTarget({ conversationId, connectionId: connectionId ?? undefined });
-        sshUiSetError(null);
+      let targetConversationId = activePinConvId;
+      let useToggleCurrent = !!conversationId && targetConversationId === conversationId;
+      if (!targetConversationId) {
+        const res = await api.conversationList().catch(() => null);
+        targetConversationId = typeof res?.latestConversationId === "string" && res.latestConversationId.length > 0
+          ? res.latestConversationId
+          : undefined;
+        useToggleCurrent = false;
       }
+      if (!targetConversationId) {
+        sshUiSetError(t("暂时没有检测到活跃对话，请先在左侧对话中发送一条消息后再点图钉。"));
+        return;
+      }
+      const nextConnectionId = isActivePinned ? null : active.connectionId;
+      if (useToggleCurrent) {
+        await api.call("toggleCurrentPin", { conversationId: targetConversationId, connectionId: nextConnectionId, expected: pinnedId ?? null });
+      } else {
+        await api.call("selectConnection", { conversationId: targetConversationId, connectionId: nextConnectionId });
+      }
+      if (nextConnectionId === null) {
+        setManualPinned(null);
+        setConversationTarget({ conversationId: targetConversationId, connectionId: undefined });
+      } else {
+        if (!conversationId) setManualPinned({ conversationId: targetConversationId, connectionId: nextConnectionId });
+        setConversationTarget({ conversationId: targetConversationId, connectionId: nextConnectionId });
+      }
+      sshUiSetError(null);
     } catch (error) {
       if (displayedConversation.current === conversationId) sshUiSetError(error?.message ?? String(error));
     } finally {
@@ -242,19 +331,33 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   };
 
 
+  // In per-conversation panel mode (`autoAdopt === false`), hydrate only this
+  // conversation's own persisted tabs so switching conversations never leaks
+  // another conversation's SSH tabs into a fresh pane — and switching back
+  // restores the conversation's open servers immediately.
   useEffect(() => {
+    if (autoAdopt) return;
+    if (viewId.startsWith("conv:")) {
+      const saved = loadPersistedPaneViews()[viewId];
+      hydrateView(viewId, saved);
+    }
+  }, [autoAdopt, viewId]);
+
+  useEffect(() => {
+    if (!ui.connectionsLoaded) return;
     reconcileViews(ui.connections);
-  }, [ui.connections]);
+  }, [ui.connectionsLoaded, ui.connections]);
 
   // Host-side sessions outlive a page reload; without adopting them into the
   // first pane to mount they would be invisible zombies no pane can disconnect.
-  // One attempt per mount only: re-adopting on every poll would hand back a
-  // server the operator just closed, which is the one thing a close must not do.
+  // Disabled in per-conversation mode (`autoAdopt === false`) so a new chat's
+  // panel starts empty until the user (or its own tool call) opens a server.
   useEffect(() => {
+    if (!autoAdopt) return;
     if (adoptedRef.current || ui.connections.length === 0) return;
     adoptedRef.current = true;
     adoptIntoView(viewId, ui.connections);
-  }, [ui.connections, viewId]);
+  }, [autoAdopt, ui.connections, viewId]);
 
   // A surface that owns no pane (the resources page) queues what it connected.
   // The first pane to render claims it, so an operator-initiated connect lands
@@ -263,8 +366,11 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   // identity-stable and would not re-render for a queue-only change.
   const paneOpenRequests = useSyncExternalStore(subscribePaneSessions, paneOpenRequestsRevision);
   useEffect(() => {
-    for (const { connectionId, select } of claimPendingOpens()) openInView(viewId, connectionId, select);
-  }, [paneOpenRequests, viewId]);
+    for (const { connectionId, select } of claimPendingOpens()) {
+      openInView(viewId, connectionId, select);
+      if (!autoAdopt) savePersistedPaneView(viewId, viewSession(viewId));
+    }
+  }, [paneOpenRequests, viewId, autoAdopt]);
 
   const handledRequest = useRef(null);
   useEffect(() => {
@@ -272,9 +378,12 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
     const { requestedConnectionId: id, requestedTab } = openRequest;
     if (id && !ui.connections.some((conn) => conn.connectionId === id)) return;
     handledRequest.current = openRequest;
-    if (id) openInView(viewId, id, true);
+    if (id) {
+      openInView(viewId, id, true);
+      if (!autoAdopt) savePersistedPaneView(viewId, viewSession(viewId));
+    }
     if (["terminal", "files", "tunnels", "logs", "database"].includes(requestedTab)) setTab(requestedTab);
-  }, [openRequest, ui.connections, viewId]);
+  }, [openRequest, ui.connections, viewId, autoAdopt]);
 
   // The host aborts this signal when the tab record disappears (or the plugin
   // unloads). Release the view's references so another pane's later close is
@@ -288,6 +397,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
 
   const openConnectionInPane = (connectionId) => {
     openInView(viewId, connectionId);
+    if (!autoAdopt) savePersistedPaneView(viewId, viewSession(viewId));
   };
 
   /**
@@ -326,12 +436,65 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
     return () => cancelAnimationFrame(frame);
   }, [tab]);
 
+  const activeSessionId = resolvePaneSessionId(active);
+
+  useEffect(() => {
+    if (!active || tab !== "terminal") return;
+    const conn = active;
+    const owners = conn.sessionOwners ?? {};
+    const connId = conn.connectionId;
+    const existingForConv = conversationId ? conn.sessions.find((id) => owners[id] === conversationId) : undefined;
+    if (existingForConv) {
+      if (ownedSessions[connId] !== existingForConv) rememberOwnedSession(connId, existingForConv);
+      return;
+    }
+    const remembered = ownedSessions[connId];
+    const validRemembered = remembered && conn.sessions.includes(remembered) && (!owners[remembered] || owners[remembered] === conversationId)
+      ? remembered
+      : undefined;
+    const singleUnowned = conn.sessions.length === 1 && !owners[conn.sessions[0]] ? conn.sessions[0] : undefined;
+    const candidateToAdopt = validRemembered ?? singleUnowned;
+
+    // If this pane already has a session (or can adopt the sole unowned one)
+    // and we do not know a conversationId yet, keep using it without opening extras.
+    if (candidateToAdopt && !conversationId) {
+      if (ownedSessions[connId] !== candidateToAdopt) rememberOwnedSession(connId, candidateToAdopt);
+      return;
+    }
+    if (sharedFallback[connId]) return;
+    if (ensuringRef.current.has(connId)) return;
+
+    // Either adopt the unowned session for this conversation, or open a dedicated PTY.
+    const requestKey = candidateToAdopt ? `${connId}:adopt:${candidateToAdopt}:${conversationId}` : `${connId}:new:${conversationId ?? "anon"}`;
+    if (ensuringRef.current.has(requestKey)) return;
+    ensuringRef.current.add(connId);
+    ensuringRef.current.add(requestKey);
+    api.openSession(connId, 100, 30, {
+      ...(conversationId ? { conversationId } : {}),
+      ...(candidateToAdopt && conversationId ? { adoptSessionId: candidateToAdopt } : {})
+    })
+      .then((res) => {
+        if (res?.sessionId) rememberOwnedSession(connId, res.sessionId);
+        return refreshConnections(api);
+      })
+      .catch(() => {
+        if (conn.sessions.length > 0) {
+          setSharedFallback((prev) => (prev[connId] ? prev : { ...prev, [connId]: true }));
+        }
+      })
+      .finally(() => {
+        ensuringRef.current.delete(connId);
+        ensuringRef.current.delete(requestKey);
+      });
+  }, [active, tab, conversationId, ownedSessions, sharedFallback, api]);
+
   const openSession = async () => {
     if (!active) return;
     sshUiSetBusy(true);
     sshUiSetError(null);
     try {
-      await api.openSession(active.connectionId, 100, 30);
+      const res = await api.openSession(active.connectionId, 100, 30, conversationId ? { conversationId } : {});
+      if (res?.sessionId) rememberOwnedSession(active.connectionId, res.sessionId);
       await refreshConnections(api);
     } catch (err) {
       sshUiSetError(err?.message ?? String(err));
@@ -341,7 +504,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   };
 
   const fillSnippet = async (command, expectedSessionId) => {
-    const sessionId = active?.sessions?.[0];
+    const sessionId = activeSessionId;
     if (!command || !sessionId) return sshUiSetError(t("请先打开当前服务器的终端，再填入快捷命令"));
     if (expectedSessionId !== undefined && sessionId !== expectedSessionId) return;
     try {
@@ -355,7 +518,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   };
 
   const chooseSnippet = (item) => {
-    const sessionId = active?.sessions?.[0];
+    const sessionId = activeSessionId;
     if (!sessionId) return sshUiSetError(t("请先打开当前服务器的终端，再填入快捷命令"));
     const parameters = snippetParameters(item.command);
     if (parameters.length > 0) {
@@ -366,13 +529,13 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   };
 
   useEffect(() => {
-    if (tab !== "snippets" || snippetDraft?.sessionId !== active?.sessions?.[0]) setSnippetDraft(null);
-  }, [tab, active?.sessions?.[0], snippetDraft?.sessionId]);
+    if (tab !== "snippets" || snippetDraft?.sessionId !== activeSessionId) setSnippetDraft(null);
+  }, [tab, activeSessionId, snippetDraft?.sessionId]);
 
   // The host verifies a single idle POSIX shell and an empty input line.
   // Never append a command to an operator draft or a foreground program.
   const cdFromFiles = async (dir) => {
-    const sessionId = active?.sessions?.[0];
+    const sessionId = activeSessionId;
     if (!sessionId || !dir) return sshUiSetError(t("请先打开当前服务器的终端，再使用 cd"));
     try {
       await api.changeDirectory(sessionId, dir);
@@ -411,7 +574,19 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
    * closing it in one of them.
    */
   const closePaneTab = async (connectionId) => {
-    if (!closeInView(viewId, connectionId)) return;
+    const orphaned = closeInView(viewId, connectionId);
+    if (!autoAdopt) savePersistedPaneView(viewId, viewSession(viewId));
+    if (!orphaned) return;
+    // Keep the underlying SSH transport alive if another conversation's
+    // persisted tab or owned PTY session still references this connection.
+    if (!autoAdopt) {
+      if (isConnectionShownElsewhere(viewId, connectionId) || isConnectionReferencedByOtherSavedViews(viewId, connectionId)) {
+        return;
+      }
+      const conn = ui.connections.find((item) => item.connectionId === connectionId);
+      const owners = Object.values(conn?.sessionOwners ?? {});
+      if (owners.some((owner) => owner && owner !== conversationId)) return;
+    }
     try {
       await api.disconnect(connectionId);
       await refreshConnections(api);
@@ -419,24 +594,14 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
       // The server-side session remains alive when disconnect fails, so put the
       // local tab back rather than pretending it was released.
       openInView(viewId, connectionId);
+      if (!autoAdopt) savePersistedPaneView(viewId, viewSession(viewId));
       sshUiSetError(t(`断开服务器失败：${error?.message ?? String(error)}`));
     }
   };
 
   return (
     <div style={panelStyles.workspace}>
-      <div className="dsh-ssh-ops-server-tabs" style={panelStyles.serverTabsWrap}
-        onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget)) setPinMenuOpen(false);
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && pinMenuOpen) {
-            event.stopPropagation();
-            setPinMenuOpen(false);
-            pinButton.current?.focus();
-          }
-        }}
-      >
+      <div className="dsh-ssh-ops-server-tabs" style={panelStyles.serverTabsWrap}>
         <div style={panelStyles.serverTabs}>
           {paneConnections.map((conn) => {
             const isActive = conn.connectionId === resolvedActiveConnectionId;
@@ -448,6 +613,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
                   style={panelStyles.serverTabLabel}
                   onClick={() => {
                     selectInView(viewId, conn.connectionId);
+                    if (!autoAdopt) savePersistedPaneView(viewId, viewSession(viewId));
                     bindAgent(conn.connectionId);
                   }}
                   title={`${conn.username}@${conn.host}:${conn.port}${isAgentTarget ? t("（Agent 正在使用此连接）") : ""}`}
@@ -489,46 +655,28 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
             {paneConnections.length === 0 ? t("＋ 连接服务器") : t("＋")}
           </button>
           <div style={panelStyles.serverTabActions}>
-            {typeof conversationId === "string" && conversationId && (
-              <button ref={pinButton} type="button" className="dsh-ssh-ops-pin-button" style={{
+              <button title={pinAction} type="button" className="dsh-ssh-ops-pin-button" style={{
                 ...panelStyles.serverTabIcon,
-                ...(isActivePinned && { color: "var(--dsw-alias-brand, #2d6cdf)" })
+                ...(isActivePinned && { color: "var(--dsw-alias-brand, #2d6cdf)", borderColor: "var(--dsw-alias-brand, #2d6cdf)" })
               }}
                 aria-label={pinAction}
-                aria-describedby={pinMenuOpen ? undefined : pinHintId}
+                aria-describedby={pinHintId}
                 aria-pressed={isActivePinned}
-                aria-expanded={canChangePin ? pinMenuOpen : undefined}
-                disabled={pinBusy || (!active && pinnedId === undefined)}
-                onClick={() => {
-                  if (canChangePin) setPinMenuOpen(!pinMenuOpen);
-                  else void setPinnedTarget(pinnedId === undefined ? active.connectionId : null);
-                }}
+                disabled={pinBusy || !pinReady || (!isActivePinned && (!active || active.connected === false))}
+                onClick={() => void togglePin()}
               >
                 <svg width="16" height="16" viewBox="0 0 24 24" fill={isActivePinned ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="m16 3 5 5-2 1-4 4v4l-1 1-3.5-3.5L4 21l6.5-6.5L7 11l1-1h4l4-4z" />
                 </svg>
               </button>
-            )}
             <TerminalAppearanceButton style={panelStyles.serverTabIcon} />
           </div>
           <span role="status" style={panelStyles.visuallyHidden}>{pinStatus}</span>
         </div>
-        {typeof conversationId === "string" && conversationId && !pinMenuOpen && (
-          <div className="dsh-ssh-ops-pin-hint" style={panelStyles.pinHint}>
-            <strong aria-hidden="true">{pinAction}</strong>
-            <div id={pinHintId} style={panelStyles.pinHintDetail}>{pinHint}</div>
-          </div>
-        )}
-        {canChangePin && pinMenuOpen && <div style={panelStyles.pinMenu}>
-          <button type="button" style={panelStyles.pinMenuItem} onClick={() => {
-            pinButton.current?.focus();
-            void setPinnedTarget(active.connectionId);
-          }}>{t("将当前服务器固定到对话")}</button>
-          <button type="button" style={panelStyles.pinMenuItem} onClick={() => {
-            pinButton.current?.focus();
-            void setPinnedTarget(null);
-          }}>{t("取消固定目标")}</button>
-        </div>}
+        <div className="dsh-ssh-ops-pin-hint" style={panelStyles.pinHint}>
+          <strong aria-hidden="true">{pinAction}</strong>
+          <div id={pinHintId} style={panelStyles.pinHintDetail}>{pinHint}</div>
+        </div>
       </div>
 
       {ui.error && <div style={panelStyles.error}>{ui.error}</div>}
@@ -587,7 +735,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
             {active && <ExecPolicyPill key={active.connectionId} api={api} connectionId={active.connectionId} />}
             {paneConnections.length > 0 ? (
               paneConnections.map((conn) => {
-                const sessionId = conn.sessions?.[0] ?? null;
+                const sessionId = resolvePaneSessionId(conn);
                 const isActive = conn.connectionId === resolvedActiveConnectionId;
                 return (
                   <div
@@ -609,7 +757,9 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
                       // the pool keeps the scrollback, the host keeps the
                       // session, and the stream replays the gap on re-attach.
                       <XtermView api={api} sessionId={sessionId} connectionId={conn.connectionId} />
-                    ) : sessionId ? null : (
+                    ) : sessionId ? null : conn.sessions?.length > 0 && isActive ? (
+                      <div style={panelStyles.emptyState}>{t("正在为此对话打开独立终端…")}</div>
+                    ) : (
                       <div style={panelStyles.emptyState}>
                         {t("会话已关闭")}
                         {isActive && (

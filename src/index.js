@@ -50,6 +50,11 @@ import { TerminalMethods } from "./service/terminal.js";
 import { BatchMethods } from "./service/batch.js";
 import { DatabaseMethods } from "./service/database.js";
 import { ExecMethods } from "./service/exec.js";
+import { BrowserTransfers } from "./service/browser-transfers.js";
+import { AgentUploadMethods } from "./service/agent-uploads.js";
+import { DirectoryTransferMethods } from "./service/directory-transfers.js";
+import { ConnectionLifecycleMethods } from "./service/connection-lifecycle.js";
+import { ExecPolicyMethods } from "./service/exec-policy.js";
 import { SftpMethods } from "./service/sftp.js";
 import { TunnelMethods } from "./service/tunnels.js";
 import { SessionLogMethods } from "./service/session-logs.js";
@@ -118,10 +123,12 @@ export class SshOpsService {
       ...config
     };
 
+    this.browserTransfers = new BrowserTransfers(this);
     this.transferTasks = new TransferTasks({ journalPath: this.config.transferJournalPath });
     this.dbOps = new DbOpsManager(this, this.config.maxDbRows);
 
-    ctx.effect(() => () => {
+    ctx.effect(() => async () => {
+      await this.browserTransfers.close();
       for (const task of this.transferTasks.entries.values()) {
         task.controller.abort(new Error("Service disposed"));
       }
@@ -240,14 +247,21 @@ export class SshOpsService {
   async list(request = {}) {
     const connections = [];
     for (const [connectionId, c] of this.connections) {
+      const sessionIds = [...c.sessions];
       const connection = {
         connectionId,
         host: c.host,
         port: c.port,
         username: c.username,
         connected: !c.dead && !c.closing,
-        sessions: [...c.sessions]
+        sessions: sessionIds
       };
+      const sessionOwners = {};
+      for (const sessionId of sessionIds) {
+        const owner = this.sessions?.get(sessionId)?.ownerConversationId;
+        if (owner) sessionOwners[sessionId] = owner;
+      }
+      if (Object.keys(sessionOwners).length > 0) connection.sessionOwners = sessionOwners;
       if (c.name !== undefined) connection.name = c.name;
       if ([...c.sessions].some((sessionId) => this.sessions?.get(sessionId)?.openedBy === "agent")) {
         connection.agentSession = true;
@@ -259,6 +273,7 @@ export class SshOpsService {
     const value = { connections, activeConnectionId: pinnedConnectionId ?? this.activeConnectionId };
     if (pinnedConnectionId !== undefined) value.pinnedConnectionId = pinnedConnectionId;
     if (request.includeSidebarPreference === true) {
+      if (pinnedConnectionId !== undefined) value.globalActiveConnectionId = this.activeConnectionId;
       value.autoRevealSidebar = this.featureSettings?.autoRevealSidebar !== false;
     }
     if (this.agentAutoConnect) {
@@ -363,6 +378,10 @@ applyMixins(SshOpsService, [
   BatchMethods,
   DatabaseMethods,
   ExecMethods,
+  AgentUploadMethods,
+  DirectoryTransferMethods,
+  ConnectionLifecycleMethods,
+  ExecPolicyMethods,
   SftpMethods,
   TunnelMethods,
   SessionLogMethods

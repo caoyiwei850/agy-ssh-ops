@@ -1,3 +1,4 @@
+import { startPoll } from "./poll.js";
 /**
  * Operator approval banner for fail-closed dangerous commands and sensitive
  * terminal/log reads. Polls `ssh_ops_ui_approval` (app-only tool) and lets the
@@ -11,6 +12,8 @@ const { useEffect, useState } = React;
 const styles = {
   container: {
     flex: "none",
+    maxHeight: "45vh",
+    overflowY: "auto",
     display: "flex",
     flexDirection: "column",
     gap: 6,
@@ -34,6 +37,8 @@ const styles = {
   },
   reason: {
     margin: 0,
+    maxHeight: 180,
+    overflowY: "auto",
     fontSize: 11,
     lineHeight: 1.5,
     whiteSpace: "pre-wrap",
@@ -47,7 +52,8 @@ const styles = {
   },
   actions: {
     display: "flex",
-    gap: 8,
+    flexShrink: 0,
+    gap: 6,
     justifyContent: "flex-end"
   },
   allowBtn: {
@@ -73,23 +79,19 @@ const styles = {
 
 export function ApprovalBanner({ api, pollMs = 1500 }) {
   const [items, setItems] = useState([]);
+  const decisionRevision = React.useRef(0);
   const [busyId, setBusyId] = useState(null);
 
   useEffect(() => {
     if (!api?.approvalList) return;
-    let alive = true;
-    const poll = async () => {
-      try {
-        const res = await api.approvalList();
-        if (alive) setItems(Array.isArray(res?.pending) ? res.pending : []);
-      } catch {}
-    };
-    poll();
-    const timer = setInterval(poll, pollMs);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+    return startPoll(async signal => {
+      const revision = decisionRevision.current;
+      const res = await api.approvalList();
+      if (signal.aborted || revision !== decisionRevision.current) return;
+      const pending = Array.isArray(res?.pending) ? res.pending : [];
+      setItems(prev => prev.length === pending.length && prev.every((item, i) => item.id === pending[i].id)
+        ? prev : pending);
+    }, pollMs, { hiddenMs: 6000 });
   }, [api, pollMs]);
 
   if (items.length === 0) return null;
@@ -98,6 +100,7 @@ export function ApprovalBanner({ api, pollMs = 1500 }) {
     setBusyId(id);
     try {
       await api.approvalDecide(id, decision);
+      decisionRevision.current++;
       setItems((prev) => prev.filter((item) => item.id !== id));
     } catch {}
     finally {
@@ -115,33 +118,33 @@ export function ApprovalBanner({ api, pollMs = 1500 }) {
         React.createElement(
           "div",
           { style: styles.header },
-          React.createElement("span", null, `${t("待确认安全操作")} · ${item.toolName}`)
-        ),
-        React.createElement("pre", { style: styles.reason }, item.reason),
-        React.createElement(
-          "div",
-          { style: styles.actions },
+          React.createElement("span", null, `${t("待确认安全操作")} · ${item.toolName}`),
           React.createElement(
-            "button",
-            {
-              type: "button",
-              style: styles.rejectBtn,
-              disabled: busyId === item.id,
-              onClick: () => decide(item.id, "reject")
-            },
-            t("拒绝")
-          ),
-          React.createElement(
-            "button",
-            {
-              type: "button",
-              style: styles.allowBtn,
-              disabled: busyId === item.id,
-              onClick: () => decide(item.id, "allow")
-            },
-            t("批准一次")
+            "div",
+            { style: styles.actions },
+            React.createElement(
+              "button",
+              {
+                type: "button",
+                style: styles.rejectBtn,
+                disabled: busyId === item.id,
+                onClick: () => decide(item.id, "reject")
+              },
+              t("拒绝")
+            ),
+            React.createElement(
+              "button",
+              {
+                type: "button",
+                style: styles.allowBtn,
+                disabled: busyId === item.id,
+                onClick: () => decide(item.id, "allow")
+              },
+              t("批准一次")
+            )
           )
-        )
+        ),
+        React.createElement("pre", { style: styles.reason }, item.reason)
       )
     )
   );

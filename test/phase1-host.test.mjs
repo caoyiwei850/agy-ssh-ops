@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -182,7 +182,7 @@ test("Phase 1.3: SshOpsService boots cleanly, registers all 41 tools, and round-
   }
 });
 
-test("Phase 1.4: Real SSH + SFTP + PTY terminal flow against local test-sshd", async () => {
+test("Phase 1.4: Real SSH + SFTP + PTY terminal flow against local test-sshd", async t => {
   const sshd = await startTestSshd();
   const dataDir = makeTempDir("agy-phase1-sshd-");
   const service = await createSshOpsService({ dataDir });
@@ -222,8 +222,22 @@ test("Phase 1.4: Real SSH + SFTP + PTY terminal flow against local test-sshd", a
       data: Buffer.from("written-by-agy-ssh-ops").toString("base64")
     });
     assert.equal(writeRes.ok, true, `sftpWriteFile failed: ${JSON.stringify(writeRes)}`);
+    const conflict = await service.sftpWriteFile({ connectionId, path: "/phase1.txt", data: "eA==", overwrite: false });
+    assert.equal(conflict.error?.code, "target-exists", JSON.stringify(conflict));
     const readBack = await service.sftpReadFile({ connectionId, path: "/phase1.txt" });
     assert.equal(Buffer.from(readBack.value.data, "base64").toString("utf8"), "written-by-agy-ssh-ops");
+
+    const data = Buffer.alloc(128 * 1024, 65);
+    const create = await service.sftpWriteFile({ connectionId, path: "/bounded.txt", data: data.toString("base64"), overwrite: false });
+    assert.equal(create.ok, true);
+    const reads = t.mock.method(service.connections.get(connectionId).sftp, "read");
+    const bounded = await service.sftpReadFile({ connectionId, path: "/bounded.txt", maxBytes: 1024 });
+    assert.equal(bounded.value.truncated, true);
+    assert.equal(reads.mock.calls.reduce((total, call) => total + call.arguments[3], 0), 1025);
+    assert.equal(bounded.value.bytes, data.length);
+    assert.equal(bounded.value.data, data.subarray(0, 1024).toString("base64"));
+    const exact = await service.sftpReadFile({ connectionId, path: "/bounded.txt", maxBytes: data.length });
+    assert.equal(exact.value.truncated, false);
 
     // Interactive PTY session + buffered cursor read
     const sessRes = await service.openSession({ connectionId, cols: 80, rows: 24 });
@@ -243,7 +257,30 @@ test("Phase 1.4: Real SSH + SFTP + PTY terminal flow against local test-sshd", a
     }
     assert.match(combined, /PTY_HELLO_123/);
 
-    await service.disconnect({ connectionId });
+    await t.test("directory methods round-trip nested files after module split", async () => {
+      const localPath = join(dataDir, "upload");
+      mkdirSync(join(localPath, "nested"), { recursive: true });
+      writeFileSync(join(localPath, "nested", "sample"), "directory transfer");
+      const remotePath = "/folder";
+      const up = await service.sftpUploadDir({ connectionId, localPath, remotePath });
+      assert.equal(up.value?.files, 1, JSON.stringify(up));
+      const dst = join(dataDir, "download");
+      const down = await service.sftpDownloadDir({ connectionId, remotePath, localPath: dst });
+      assert.equal(down.value?.files, 1, JSON.stringify(down));
+      assert.equal(readFileSync(join(dst, "nested", "sample"), "utf8"), "directory transfer");
+    });
+
+    await t.test("failed verification and disconnect clean pending browser uploads", async () => {
+      const start = () => service.browserTransfers.request({ action: "upload", connectionId, path: "/sample", size: 0, overwrite: false });
+      const first = await start();
+      const failed = await service.browserTransfers.request({ action: "finish", id: first.value.id, digest: "0".repeat(64) });
+      assert.equal(failed.ok, false);
+      assert.equal(service.browserTransfers.entries.size, 0);
+      assert.equal((await start()).ok, true);
+      await service.disconnect({ connectionId });
+      assert.equal(service.browserTransfers.entries.size, 0);
+      assert.ok(!readdirSync(sshd.sftpRoot).some(name => name.startsWith(".agy-upload-") || name === "sample"));
+    });
   } finally {
     await service.dispose();
     await sshd.stop();

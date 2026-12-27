@@ -140,15 +140,6 @@ export const panelStyles = {
     boxShadow: "0 6px 16px rgba(0,0,0,.18)"
   },
   pinHintDetail: { marginTop: 2 },
-  pinMenu: {
-    position: "absolute", right: 38, top: "100%", zIndex: 4, display: "grid", padding: 4,
-    border: "1px solid var(--dsh-ssh-ops-border, #3a414b)", borderRadius: 6,
-    background: "var(--dsh-ssh-ops-surface, #161b21)", boxShadow: "0 6px 16px rgba(0,0,0,.18)"
-  },
-  pinMenuItem: {
-    border: "none", borderRadius: 4, background: "transparent", cursor: "pointer",
-    padding: "6px 8px", fontSize: 12, textAlign: "left", color: "var(--dsh-ssh-ops-text, #d7dbe2)"
-  },
   serverTabs: {
     display: "flex",
     gap: 2,

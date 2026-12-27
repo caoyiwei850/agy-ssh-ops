@@ -140,6 +140,15 @@ test("Phase 5: Per-conversation SSH target pinning via hooks.json + MCP Server i
     });
     assert.equal(pin2.structuredContent.ok, true);
 
+    const snapshot = async args => (await client.callTool({
+      name: "ssh_ops_ui_rpc", arguments: { method: "list", args }
+    })).structuredContent.value;
+    const globalList = await snapshot({});
+    const combined = await snapshot({ conversationId: conv1, includeSidebarPreference: true });
+    assert.equal(combined.pinnedConnectionId, connA);
+    assert.equal(combined.globalActiveConnectionId, globalList.activeConnectionId);
+    assert.equal(typeof combined.autoRevealSidebar, "boolean");
+
     // 3. UI conversation list reflects both conversations with their pinnedConnectionId
     const convList = await client.callTool({ name: "ssh_ops_ui_conversations", arguments: {} });
     assert.equal(convList.structuredContent.ok, true);
@@ -245,7 +254,15 @@ test("Phase 5: Per-conversation SSH target pinning via hooks.json + MCP Server i
         args: { ServerName: "ssh-ops_ssh-ops", ToolName: "ssh_exec", Arguments: { command: "echo FREE" } }
       }
     });
-    assert.deepEqual(afterUnpin, {});
+    assert.deepEqual(afterUnpin, {
+      decision: "allow",
+      overwrite: {
+        Arguments: {
+          command: "echo FREE",
+          _conversation_id: conv1
+        }
+      }
+    });
   } finally {
     await client.close().catch(() => {});
     await transport.close().catch(() => {});

@@ -9,6 +9,7 @@ import { requestPaneOpen } from "./pane-selection.js";
 
 let snapshot = {
   connections: [],
+  connectionsLoaded: false,
   activeConnectionId: null,
   features: null,
   // A settings-page "进入项目" request gives the first mounted SSH pane a
@@ -64,7 +65,7 @@ export function sshUiRequestSurface() {
 }
 
 export function sshUiSetConnections(connections) {
-  set({ connections });
+  set({ connections, connectionsLoaded: true });
 }
 
 /**

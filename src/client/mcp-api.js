@@ -5,6 +5,7 @@
  * SshDatabase, SshResources, SshTunnels, SshLogs, XtermView) communicates over
  * `app.callServerTool()` to the app-only MCP tools without touching DSH Typert.
  */
+import { transferFile } from "./files/transfer.js";
 import { SshApi, SshApiError } from "./api.js";
 
 function unwrapToolEnvelope(result, fallbackMethod) {
@@ -50,31 +51,12 @@ export class AntigravitySshApi extends SshApi {
     return null;
   }
 
-  /**
-   * Override XHR streaming upload (/ssh-ops/stream/file is unavailable inside
-   * isolated MCP App iframes). Uses app-only SFTP RPC for browser File objects
-   * while preserving overwrite conflict detection.
-   */
-  async sftpUploadFile(connectionId, path, file, onProgress, signal, { overwrite = true } = {}) {
-    if (signal?.aborted) {
-      throw new SshApiError("upload-cancelled", "Upload cancelled");
-    }
-    if (!overwrite) {
-      try {
-        await this.sftpStat(connectionId, path);
-        throw new SshApiError("target-exists", `Target already exists: ${path}`);
-      } catch (err) {
-        if (err?.code === "target-exists") throw err;
-      }
-    }
-    const buf = await file.arrayBuffer();
-    if (signal?.aborted) {
-      throw new SshApiError("upload-cancelled", "Upload cancelled");
-    }
-    const bytes = new Uint8Array(buf);
-    const res = await this.sftpWriteFile(connectionId, path, bytes);
-    onProgress?.(bytes.byteLength, bytes.byteLength);
-    return res;
+  sftpUploadFile(connectionId, path, file, onProgress, signal, { overwrite = false } = {}) {
+    return transferFile(this, { connectionId, path, file, overwrite, onProgress, signal });
+  }
+
+  sftpDownloadFile(connectionId, path, destination, onProgress, signal) {
+    return transferFile(this, { connectionId, path, destination, onProgress, signal });
   }
 
   // ── App-only extensions ────────────────────────────────────────────────────

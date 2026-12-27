@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as React from "react";
@@ -10,6 +10,8 @@ import { createAgySshOpsMcpServer } from "../src/mcp/server.js";
 import { handleAppOnlyTool } from "../src/mcp/app-tools.js";
 import { createAntigravityCredentials, createAntigravitySshApi } from "../src/client/mcp-api.js";
 import { installServerBackedStorage } from "../src/client/server-storage.js";
+import { getDisplaySettings, setDisplaySettings, refreshDisplaySettings } from "../src/client/terminal-display/settings.js";
+import { loadTerminalFontSize, saveTerminalFontSize } from "../src/client/terminal-zoom.js";
 import { ApprovalBanner } from "../src/client/ApprovalBanner.js";
 
 const MAX_HTML_BYTES = 10 * 1024 * 1024;
@@ -26,8 +28,9 @@ function makeFakeApp({ service, approvalGate }) {
   };
 }
 
-test("Phase 3.1: Built single-file HTML bundles exist, are self-contained, and stay well under 10 MiB", () => {
-  const uiDir = resolve(import.meta.dirname, "..", "dist", "plugin", "ui");
+test("Phase 3.1: Built single-file HTML bundles and optional native workbench bundle exist within limits", () => {
+  const pluginDir = resolve(import.meta.dirname, "..", "dist", "plugin");
+  const uiDir = join(pluginDir, "ui");
   for (const filename of ["panel.html", "workbench.html"]) {
     const filePath = join(uiDir, filename);
     const size = statSync(filePath).size;
@@ -41,6 +44,11 @@ test("Phase 3.1: Built single-file HTML bundles exist, are self-contained, and s
     assert.equal(/<script[^>]+src=/.test(html), false, `${filename} must not load external scripts`);
     assert.equal(/<link[^>]+rel=["']stylesheet["']/.test(html), false, `${filename} must not load external stylesheets`);
   }
+
+  const nativeBundle = join(pluginDir, "native", "workbench.iife.js");
+  assert.ok(existsSync(nativeBundle), "native/workbench.iife.js should remain built");
+  const code = readFileSync(nativeBundle, "utf8");
+  assert.equal(code.includes("v0.2.0-alpha"), false, "native bundle must not contain alpha version string");
 });
 
 test("Phase 3.2: AntigravitySshApi, CredentialsShim, and ServerBackedStorage round-trip cleanly across reloads", async () => {
@@ -86,6 +94,21 @@ test("Phase 3.2: AntigravitySshApi, CredentialsShim, and ServerBackedStorage rou
 
     const storage3 = await installServerBackedStorage(api);
     assert.equal(storage3.getItem("dsh-ssh-ops:font-size"), null);
+
+    // Terminal display settings (semantic highlight) & zoom must survive
+    // reloads even though settings.js was imported before storage hydration.
+    assert.equal(getDisplaySettings().highlightEnabled, false);
+    setDisplaySettings({ highlightEnabled: true });
+    saveTerminalFontSize(17);
+    await storage3.flush();
+
+    Object.defineProperty(globalThis, "localStorage", { value: undefined, configurable: true, writable: true });
+    refreshDisplaySettings();
+    assert.equal(getDisplaySettings().highlightEnabled, false);
+
+    await installServerBackedStorage(api);
+    assert.equal(getDisplaySettings().highlightEnabled, true);
+    assert.equal(loadTerminalFontSize(), 17);
   } finally {
     await bundle.dispose();
     rmSync(dataDir, { recursive: true, force: true });
@@ -205,5 +228,54 @@ test("Workbench policy changes require in-app confirmation and persist through U
     window.close();
     await bundle.dispose();
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("file pane shows download progress and cancels the selected task", async () => {
+  const { build } = await import("esbuild");
+  const { outputFiles } = await build({
+    stdin: { resolveDir: process.cwd(), contents: `
+      import React from "react";
+      import {createRoot} from "react-dom/client";
+      import {SshFiles} from "./src/client/SshFiles.jsx";
+      window.root = createRoot(document.getElementById("root"));
+      window.root.render(React.createElement(SshFiles, {api: window.api, connectionId: "test"}));
+    ` },
+    bundle: true, write: false, define: { "process.env.NODE_ENV": '"production"' }
+  });
+  const dom = new JSDOM('<div id="root"></div>', { runScripts: "outside-only", url: "https://localhost/" });
+  const { window } = dom;
+  const find = async selector => {
+    for (let i = 0; i < 100; i++) {
+      const el = window.document.querySelector(selector);
+      if (el) return el;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail("Missing " + selector);
+  };
+  let signal;
+  window.api = {
+    list: async () => ({ connections: [] }),
+    sftpList: async () => ({ entries: [{ name: "large.bin", size: 8388608, isDirectory: false }] }),
+    sftpDownloadFile: async (connectionId, path, destination, report, controllerSignal) => {
+      signal = controllerSignal;
+      report(262144, 8388608);
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    }
+  };
+  try {
+    window.eval(outputFiles[0].text);
+    const row = await find('[title^="large.bin"]');
+    row.dispatchEvent(new window.MouseEvent("dblclick", { bubbles: true }));
+    const progress = await find("section progress");
+    assert.equal(progress.value, 262144);
+    assert.equal(progress.max, 8388608);
+    progress.parentElement.querySelector("button").click();
+    assert.equal(signal.aborted, true);
+    await find("section [role=status]:not(:has(progress))");
+    assert.equal(window.document.querySelector("[role=alert]"), null);
+  } finally {
+    window.root?.unmount();
+    window.close();
   }
 });

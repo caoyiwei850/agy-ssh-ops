@@ -9,7 +9,8 @@
  * - PreToolUse: injects `_conversation_id` into `ssh_ops_open_terminal` and
  *   enforces conversation-pinned SSH targets on all ssh-ops MCP tool calls.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -78,38 +79,72 @@ function atomicWriteJson(filePath, data) {
   } catch {}
 }
 
-function recordConversation(dataDir, payload) {
+async function withFileLock(lockPath, fn, { retries = 5, retryDelayMs = 15, staleMs = 5000 } = {}) {
+  const dir = join(lockPath, "..");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let fd = -1;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") return;
+      // Clear stale lock files left behind by a crashed hook process.
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > staleMs) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {}
+      if (attempt < retries) {
+        await sleep(retryDelayMs * (attempt + 1));
+      }
+    }
+  }
+  if (fd < 0) return;
+  try {
+    return fn();
+  } finally {
+    try { closeSync(fd); } catch {}
+    try { unlinkSync(lockPath); } catch {}
+  }
+}
+
+async function recordConversation(dataDir, payload) {
   const conversationId = typeof payload?.conversationId === "string" ? payload.conversationId.trim() : "";
   if (!conversationId) return "";
 
   const filePath = join(dataDir, "conversations.json");
-  const prev = readJsonSafe(filePath);
-  const prevList = Array.isArray(prev?.conversations) ? prev.conversations : [];
-  const existing = prevList.find((item) => item?.conversationId === conversationId);
+  const lockPath = `${filePath}.lock`;
+  await withFileLock(lockPath, () => {
+    const prev = readJsonSafe(filePath);
+    const prevList = Array.isArray(prev?.conversations) ? prev.conversations : [];
+    const existing = prevList.find((item) => item?.conversationId === conversationId);
 
-  const rawPrompt = typeof payload.lastUserInput === "string" ? payload.lastUserInput.trim().replace(/\s+/g, " ") : "";
-  const title = rawPrompt ? rawPrompt.slice(0, 60) : (existing?.title ?? "");
-  const workspacePath = Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === "string"
-    ? payload.workspacePaths[0]
-    : (existing?.workspacePath ?? "");
+    const rawPrompt = typeof payload.lastUserInput === "string" ? payload.lastUserInput.trim().replace(/\s+/g, " ") : "";
+    const title = rawPrompt ? rawPrompt.slice(0, 60) : (existing?.title ?? "");
+    const workspacePath = Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === "string"
+      ? payload.workspacePaths[0]
+      : (existing?.workspacePath ?? "");
 
-  const entry = {
-    conversationId,
-    title,
-    workspacePath,
-    updatedAt: new Date().toISOString()
-  };
+    const entry = {
+      conversationId,
+      title,
+      workspacePath,
+      updatedAt: new Date().toISOString()
+    };
 
-  const merged = [
-    entry,
-    ...prevList.filter((item) => item?.conversationId && item.conversationId !== conversationId)
-  ].slice(0, MAX_CONVERSATIONS);
+    const merged = [
+      entry,
+      ...prevList.filter((item) => item?.conversationId && item.conversationId !== conversationId)
+    ].slice(0, MAX_CONVERSATIONS);
 
-  atomicWriteJson(filePath, {
-    version: 1,
-    latestConversationId: conversationId,
-    conversations: merged
-  });
+    atomicWriteJson(filePath, {
+      version: 1,
+      latestConversationId: conversationId,
+      conversations: merged
+    });
+  }).catch(() => {}); // History is optional. Always keep the ID for pin enforcement.
 
   return conversationId;
 }
@@ -228,6 +263,15 @@ function handlePreToolUse(dataDir, payload, conversationId) {
 
   const pinnedId = readPinnedTarget(dataDir, conversationId);
   if (!pinnedId) {
+    // Even without a conversation pin, propagate conversationId so the host
+    // routes ssh_exec echo, ssh_write, and ssh_read to this conversation's own
+    // PTY session instead of broadcasting across unrelated windows.
+    if (CONNECTION_TARGET_TOOLS.has(mcpToolName) || CONVERSATION_AWARE_TOOLS.has(mcpToolName) || mcpToolName === "db_connect") {
+      return buildOverwrite(extracted, {
+        ...mcpArgs,
+        _conversation_id: conversationId
+      });
+    }
     return {};
   }
 
@@ -295,7 +339,7 @@ async function main() {
   }
 
   const dataDir = getDataDir();
-  const conversationId = recordConversation(dataDir, payload);
+  const conversationId = await recordConversation(dataDir, payload);
   const event = payload.hookEventName;
 
   let output = {};

@@ -48,12 +48,19 @@ export function createDisplaySettings({ storage, eventTarget = globalThis } = {}
    * builtinEnabled?: boolean, customRules?: Readonly<ReturnType<typeof normalizeCustomRules>>}>} */
   let snapshot = DEFAULTS;
   let lastStoredValue;
+  const resolveStorage = () => {
+    try { return storage ?? globalThis.localStorage; } catch { return undefined; }
+  };
+  const readStored = () => {
+    const active = resolveStorage();
+    const saved = active?.getItem?.(KEY);
+    return { active, saved };
+  };
   try {
-    storage ??= globalThis.localStorage;
-    const saved = storage?.getItem(KEY);
+    const { active, saved } = readStored();
     lastStoredValue = saved;
     snapshot = saved === null || saved === undefined
-      ? Object.freeze({ ...DEFAULTS, highlightEnabled: storage?.getItem(LEGACY_KEY) === "true" })
+      ? Object.freeze({ ...DEFAULTS, highlightEnabled: active?.getItem?.(LEGACY_KEY) === "true" })
       : parse(saved);
   } catch {}
   const listeners = new Set();
@@ -64,30 +71,35 @@ export function createDisplaySettings({ storage, eventTarget = globalThis } = {}
   };
   const refresh = () => {
     try {
-      const saved = storage?.getItem(KEY);
+      const { active, saved } = readStored();
       // Preserve in-memory changes when storage writes are blocked. Only an
       // actual change on disk should replace the local snapshot.
       if (saved !== lastStoredValue) {
         lastStoredValue = saved;
-        apply(parse(saved));
+        apply(saved === null || saved === undefined
+          ? Object.freeze({ ...DEFAULTS, highlightEnabled: active?.getItem?.(LEGACY_KEY) === "true" })
+          : parse(saved));
       }
     } catch {}
   };
   const onStorage = (event) => {
-    if ((event.key === KEY || event.key === null) && (!event.storageArea || event.storageArea === storage)) {
+    const active = resolveStorage();
+    if ((event.key === KEY || event.key === null) && (!event.storageArea || event.storageArea === active)) {
       // Read the current value: queued storage events may already be stale.
       refresh();
     }
   };
   return {
     getSnapshot: () => snapshot,
+    refresh,
     update(patch) {
       refresh();
       const next = parse(JSON.stringify({ ...snapshot, ...(typeof patch === "function" ? patch(snapshot) : patch) }));
       try {
+        const active = resolveStorage();
         const saved = JSON.stringify(next);
-        storage?.setItem(KEY, saved);
-        lastStoredValue = storage?.getItem(KEY);
+        active?.setItem?.(KEY, saved);
+        lastStoredValue = active?.getItem?.(KEY);
       } catch {}
       apply(next);
     },
@@ -110,6 +122,7 @@ const settings = createDisplaySettings();
 export const getDisplaySettings = settings.getSnapshot;
 export const setDisplaySettings = settings.update;
 export const subscribeDisplaySettings = settings.subscribe;
+export const refreshDisplaySettings = settings.refresh;
 
 export function restoreDisplayBackup(text) {
   const restored = parseSchemeBackup(text);

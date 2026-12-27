@@ -9,6 +9,7 @@ Native **Google Antigravity** plugin (MCP Server + MCP Apps UI + Lifecycle Hooks
 ## Features
 
 - **Right Side Pane (`aux_pane` — SSH Terminal)**: Interactive xterm.js terminal with server-buffered reconnect replay, theme sync, search, zoom, SFTP browser & editor, port forwarding tunnels, session logs, database workbench, and operator approval banner.
+- **Side pane SFTP transfers** use 256 KiB chunks with progress, cancellation and per-chunk retries. Uploads use a remote temporary file until the client and plugin server agree on byte count and SHA-256. Downloads write to the selected file when available. The browser Blob fallback requires storage proportional to the file size. Restart interrupted transfers manually. The plugin attempts cleanup on cancellation or after two idle minutes. A dropped connection may leave a temporary file on the server.
 - **Left Sidebar Full Page (`global` — SSH Ops)**: Manage servers, groups, shared credentials, jump hosts, SOCKS5/HTTP CONNECT proxies, OpenSSH imports, DSH-compatible encrypted backups, AI safety policies, and feature toggles.
 - **Per-Conversation Target Pinning (`hooks.json`)**: Automatically tracks each conversation's `conversationId`, pins concurrent conversations to separate SSH targets, and blocks cross-server access while pinned.
 - **41 Model-Facing MCP Tools**: Full SSH session, SFTP, database (MySQL, PostgreSQL, openGauss, SQLite, ClickHouse, Redis, MongoDB), tunnel, session log, and batch execution coverage.

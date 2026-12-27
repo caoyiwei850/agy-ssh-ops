@@ -8,6 +8,8 @@
  * flushes mutations back via `ssh_ops_ui_prefs` with 250ms debounce.
  */
 
+import { refreshDisplaySettings } from "./terminal-display/settings.js";
+
 export class ServerBackedStorage {
   constructor(api, initialEntries = {}) {
     this.api = api;
@@ -94,5 +96,8 @@ export async function installServerBackedStorage(api) {
       writable: true
     });
   } catch {}
+  // Modules imported before app.connect() ran may have initialized snapshots
+  // against the empty iframe localStorage; sync them now that the shim is live.
+  refreshDisplaySettings();
   return storage;
 }

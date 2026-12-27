@@ -43,6 +43,7 @@ try { chmodSync(resolve(pluginDir, "hooks", "ssh-ops-hook.mjs"), 0o755); } catch
 // Mark dist/plugin as ESM and link repository node_modules so external drivers resolve cleanly.
 writeFileSync(resolve(pluginDir, "package.json"), JSON.stringify({
   name: "ssh-ops-plugin-runtime",
+  version: JSON.parse(readFileSync(resolve(pluginDir, "plugin.json"), "utf8")).version,
   private: true,
   type: "module"
 }, null, 2) + "\n", "utf8");
@@ -68,8 +69,8 @@ if (!existsSync(resolve(pluginDir, manifest.logo))) {
   throw new Error(`plugin.json logo missing: ${manifest.logo}`);
 }
 
-// Validate built artifacts
-for (const rel of ["bin/ssh-ops-mcp.mjs", "ui/panel.html", "ui/workbench.html", "skills/ssh-ops/SKILL.md", "rules/AGENTS.md", "hooks.json", "hooks/ssh-ops-hook.mjs"]) {
+// Validate built artifacts (both official aux_pane/global UI bundles and optional native bundle).
+for (const rel of ["bin/ssh-ops-mcp.mjs", "ui/panel.html", "ui/workbench.html", "native/workbench.iife.js", "native/standalone.iife.js", "native/window-server.mjs", "skills/ssh-ops/SKILL.md", "rules/AGENTS.md", "hooks.json", "hooks/ssh-ops-hook.mjs"]) {
   const abs = resolve(pluginDir, rel);
   if (!existsSync(abs)) {
     throw new Error(`Missing required plugin artifact: ${rel}`);

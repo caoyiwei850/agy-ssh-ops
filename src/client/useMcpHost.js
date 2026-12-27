@@ -10,8 +10,6 @@ import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextp
 import { createAntigravityCredentials, createAntigravitySshApi } from "./mcp-api.js";
 import { installServerBackedStorage } from "./server-storage.js";
 import { setLanguage } from "./locale.js";
-import { startAgentConnectionPoll } from "./agent-connection-poll.js";
-import { sshUiAnnounceAgentConnections } from "./store.js";
 
 const { useEffect, useState } = React;
 
@@ -47,8 +45,7 @@ export function useMcpHost(appName) {
 
   useEffect(() => {
     let alive = true;
-    let stopPoll = null;
-    const app = new App({ name: appName, version: "0.1.0" }, {});
+    const app = new App({ name: appName, version: typeof __DSH_SSH_OPS_VERSION__ !== "undefined" ? __DSH_SSH_OPS_VERSION__ : "0.2.0" }, {});
 
     app.ontoolresult = (result) => {
       if (!alive) return;
@@ -79,11 +76,6 @@ export function useMcpHost(appName) {
         } catch {}
 
         if (!alive) return;
-        stopPoll = startAgentConnectionPoll({
-          api,
-          onAgentConnections: (conns) => sshUiAnnounceAgentConnections(conns)
-        });
-
         setState((prev) => ({
           ...prev,
           ready: true,
@@ -105,7 +97,6 @@ export function useMcpHost(appName) {
 
     return () => {
       alive = false;
-      try { stopPoll?.(); } catch {}
     };
   }, [appName]);
 

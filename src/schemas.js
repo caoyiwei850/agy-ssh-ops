@@ -127,6 +127,8 @@ export const connectionInfoSchema = z.object({
   username: z.string(),
   connected: z.boolean(),
   sessions: z.array(z.string()),
+  // Map of sessionId -> owning conversationId for per-conversation terminal isolation
+  sessionOwners: z.record(z.string()).optional(),
   // True while the connection has a live session opened by the agent
   // (ssh_connect_profile); the browser auto-reveals the SSH surface for it.
   agentSession: z.boolean().optional(),
@@ -149,6 +151,7 @@ export const listResultSchema = resultSchema(
     connections: z.array(connectionInfoSchema),
     activeConnectionId: z.string().nullable(),
     pinnedConnectionId: z.string().optional(),
+    globalActiveConnectionId: z.string().nullable().optional(),
     // Present only while the operator's AI-auto-connect switch is on.
     resources: z.array(savedResourceInfoSchema).optional(),
     autoRevealSidebar: z.boolean().optional()
@@ -479,7 +482,9 @@ export const openSessionRequestSchema = z.object({
   connectionId: z.string().min(1),
   cols: z.number().int().min(2).max(500).optional(),
   rows: z.number().int().min(1).max(200).optional(),
-  openedBy: z.enum(["panel", "agent"]).optional()
+  openedBy: z.enum(["panel", "agent"]).optional(),
+  conversationId: conversationIdSchema.optional(),
+  adoptSessionId: z.string().min(1).optional()
 });
 
 export const sessionInfoSchema = z.object({
@@ -487,7 +492,9 @@ export const sessionInfoSchema = z.object({
   connectionId: z.string(),
   cols: z.number(),
   rows: z.number(),
-  alive: z.boolean()
+  alive: z.boolean(),
+  conversationId: conversationIdSchema.optional(),
+  reused: z.boolean().optional()
 });
 
 export const openSessionResultSchema = resultSchema(sessionInfoSchema);
@@ -554,7 +561,8 @@ export const forgetHostKeyResultSchema = resultSchema(z.object({ forgotten: z.bo
 export const readRequestSchema = z.object({
   sessionId: z.string().min(1),
   timeoutMs: z.number().int().min(0).max(60000).optional(),
-  after: z.number().int().nonnegative().safe().optional()
+  after: z.number().int().nonnegative().safe().optional(),
+  attach: z.boolean().optional()
 });
 
 // Stream push: one sessionId, endless item stream. Each yielded item reuses
@@ -647,6 +655,7 @@ export const sftpReadResultSchema = resultSchema(
 );
 
 export const sftpWriteRequestSchema = z.object({
+  overwrite: z.boolean().optional(),
   connectionId: z.string().optional(),
   path: z.string().min(1),
   data: z.string()

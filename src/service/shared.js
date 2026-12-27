@@ -71,18 +71,6 @@ export const RECONNECT_WAIT_MS = 30000;
 // an empty item at this cadence, so the client can tell a live-but-quiet
 // terminal from a dead WebSocket mux.
 export const STREAM_HEARTBEAT_MS = 15000;
-// Streaming file plane (workbench S6 patch): plain-HTTP byte routes registered
-// on the DSH webserver, guarded by the connection service's Host/Origin +
-// browser-cookie fence (the same guard the typert gateway applies to /api and
-// /api/remote.mux). Raw bytes on the wire — no base64 envelope, and no
-// whole-file buffering on either side of the ssh2 SFTP streams.
-export const STREAM_ROUTE_PREFIX = "/ssh-ops/stream";
-export const DOWNLOAD_REMOTE_HASH_TIMEOUT_MS = 5 * 60_000;
-export const STREAM_HIGH_WATER_MARK = 256 * 1024;
-// Zombie-upload bound: a paused request cannot observe the client's FIN while
-// unread body bytes precede it (Node reports request close only after the body
-// drains), so an idle-socket timeout backstops the cancelled-upload cleanup.
-export const STREAM_IDLE_TIMEOUT_MS = 30000;
 // batchRun opens a full SSH connect + exec per target; an unbounded Promise.all
 // would storm every selected server (and any rate-limited network path between)
 // at once. Worker-pool the targets instead.

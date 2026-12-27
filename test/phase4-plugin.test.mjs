@@ -37,6 +37,10 @@ test("Phase 4: Packaged dist/plugin passes Antigravity manifest, MCP config, bun
       `--data-dir=${dataDir}`,
       `--ui-dir=${join(pluginDir, "ui")}`
     ],
+    env: {
+      ...process.env,
+      AGY_SSH_OPS_NATIVE_IPC: "0"
+    },
     stderr: "pipe"
   });
   const client = new Client({ name: "phase4-plugin-verifier", version: "1.0.0" }, { capabilities: {} });
@@ -46,7 +50,7 @@ test("Phase 4: Packaged dist/plugin passes Antigravity manifest, MCP config, bun
     const { tools } = await client.listTools();
     assert.equal(tools.length, 49);
 
-    // Verify bundled real UI HTML (not fallback placeholder) is served over MCP resources
+    // Verify bundled real UI HTML (right aux_pane terminal + left global workbench) is served over MCP resources
     const panel = await client.readResource({ uri: "ui://ssh-ops/panel.html" });
     assert.equal(panel.contents[0].mimeType, "text/html;profile=mcp-app");
     assert.ok(panel.contents[0].text.length > 500_000, "panel.html should serve the full bundled React+xterm app");

@@ -1,3 +1,4 @@
+import { startPoll } from "../poll.js";
 /** Session-scoped execution-policy corner pill and confirmation modal. */
 import * as React from "react";
 import { t } from "../../i18n/core.js";
@@ -22,20 +23,14 @@ export function ExecPolicyPill({ api, connectionId }) {
 
   useEffect(() => {
     if (busy) return;
-    let alive = true;
-    let timer;
-    const refresh = async () => {
+    return startPoll(async signal => {
       try {
         const value = await api.execPolicyGet(connectionId);
-        if (alive) setInfo(value);
+        if (!signal.aborted) setInfo(value);
       } catch {
-        if (alive) setInfo(null);
-      } finally {
-        if (alive) timer = setTimeout(refresh, 3000);
+        if (!signal.aborted) setInfo(null);
       }
-    };
-    void refresh();
-    return () => { alive = false; clearTimeout(timer); };
+    }, 3000);
   }, [api, connectionId, busy]);
 
   const applyTier = async (tier) => {

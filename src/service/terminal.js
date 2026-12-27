@@ -23,12 +23,52 @@ import {
 } from "./shared.js";
 
 export class TerminalMethods {
-  async openSession(request) {
+  async openSession(request, activate = true) {
     const conn = this.connections.get(request.connectionId);
     if (conn === void 0) return { ok: false, error: fail("no-connection", noConnectionGuidance(request.connectionId, this.savedResourceNameList(), this.agentAutoConnect)) };
     if (this.sessions.size >= MAX_SESSIONS) return { ok: false, error: fail("session-limit", `too many live sessions (${MAX_SESSIONS})`) };
     if (!(await this.ensureAlive(conn))) {
       return { ok: false, error: fail("connection-lost", `connection "${request.connectionId}" is down and could not be re-established`) };
+    }
+    const ownerConversationId = typeof request.conversationId === "string" && request.conversationId.length > 0
+      ? request.conversationId
+      : null;
+    if (ownerConversationId !== null) {
+      for (const existingId of conn.sessions) {
+        const existing = this.sessions.get(existingId);
+        if (existing && existing.exited === null && existing.stream !== null && existing.ownerConversationId === ownerConversationId) {
+          return {
+            ok: true,
+            value: {
+              sessionId: existing.id,
+              connectionId: request.connectionId,
+              cols: existing.cols,
+              rows: existing.rows,
+              alive: true,
+              conversationId: ownerConversationId,
+              reused: true
+            }
+          };
+        }
+      }
+      if (request.adoptSessionId && conn.sessions.has(request.adoptSessionId)) {
+        const candidate = this.sessions.get(request.adoptSessionId);
+        if (candidate && candidate.exited === null && candidate.stream !== null && !candidate.ownerConversationId) {
+          candidate.ownerConversationId = ownerConversationId;
+          return {
+            ok: true,
+            value: {
+              sessionId: candidate.id,
+              connectionId: request.connectionId,
+              cols: candidate.cols,
+              rows: candidate.rows,
+              alive: true,
+              conversationId: ownerConversationId,
+              reused: true
+            }
+          };
+        }
+      }
     }
     const sessionId = randomUUID();
     const cols = request.cols ?? 80;
@@ -49,6 +89,7 @@ export class TerminalMethods {
     const session = {
       id: sessionId,
       connectionId: request.connectionId,
+      ownerConversationId,
       openedAt: new Date().toISOString(),
       openedBy: request.openedBy ?? "panel",
       cols,
@@ -110,7 +151,7 @@ export class TerminalMethods {
       // The panel opens this session immediately after a successful manual
       // connection. Remember it so agent tools can act on the same server
       // without making the model discover an opaque connection id first.
-      this.activeConnectionId = request.connectionId;
+      if (activate) this.activeConnectionId = request.connectionId;
       {
         const conn = this.connections.get(request.connectionId);
         // Recording starts with the session's FIRST output, not with the
@@ -135,7 +176,8 @@ export class TerminalMethods {
         connectionId: request.connectionId,
         cols,
         rows,
-        alive: true
+        alive: true,
+        ...(ownerConversationId !== null ? { conversationId: ownerConversationId } : {})
       }
     };
   }
@@ -252,12 +294,22 @@ export class TerminalMethods {
     }
     // Cursor readers share the append-only journal. This keeps stream-to-poll
     // fallback exact and lets multiple panes observe the same bytes without
-    // competing for a destructive buffer.
-    if (request.after !== undefined) {
+    // competing for a destructive buffer. `attach: true` performs a bounded
+    // cold attach (matching terminalStream) so initial polls never drain or
+    // blow past MCP payload limits on long-lived sessions.
+    if (request.after !== undefined || request.attach === true) {
       const journal = this.terminalOutput(session);
-      const available = journal.read(request.after);
-      if (available.data !== "" || session.exited !== null) {
-        return { ok: true, value: { ...available, data: encodeData(available.data), exit: session.exited } };
+      let cursor = request.after;
+      let initial;
+      if (cursor === undefined) {
+        const window = journal.readWindow(undefined, this.config.streamAttachTailBytes);
+        cursor = window.nextOffset;
+        initial = { data: window.data, startOffset: window.offset, offset: window.nextOffset };
+      } else {
+        initial = journal.read(cursor);
+      }
+      if (initial.data !== "" || session.exited !== null) {
+        return { ok: true, value: { ...initial, data: encodeData(initial.data), exit: session.exited } };
       }
       const timeoutMs = request.timeoutMs ?? this.config.defaultReadTimeoutMs;
       return new Promise((resolve) => {
@@ -268,7 +320,7 @@ export class TerminalMethods {
           clearTimeout(timer);
           const index = session.waiters.indexOf(waiter);
           if (index >= 0) session.waiters.splice(index, 1);
-          const item = journal.read(request.after);
+          const item = journal.read(cursor);
           resolve({ ok: true, value: { ...item, data: encodeData(item.data), exit: session.exited } });
         };
         const timer = setTimeout(finish, timeoutMs);
@@ -444,41 +496,6 @@ export class TerminalMethods {
     }
     this.rememberExit(request.sessionId, session.exited ?? { code: 0 });
     return { ok: true, value: { closed: true } };
-  }
-
-  async disconnect(request) {
-    const conn = this.connections.get(request.connectionId);
-    if (conn === void 0) return { ok: false, error: fail("no-connection", noConnectionGuidance(request.connectionId, this.savedResourceNameList(), this.agentAutoConnect)) };
-    // Explicit disconnect: never auto-reconnect, and stop any in-flight one.
-    conn.closing = true;
-    if (conn.reconnectTimer !== null) {
-      clearTimeout(conn.reconnectTimer);
-      conn.reconnectTimer = null;
-    }
-    for (const sessionId of [...conn.sessions]) {
-      const session = this.sessions.get(sessionId);
-      if (session) {
-        this.sessions.delete(sessionId);
-        if (session.exited === null && session.stream !== null) {
-          this.recordExit(session, { code: 0, reason: "operator-close" });
-          try { session.stream.end(); } catch {}
-        }
-        this.rememberExit(sessionId, session.exited ?? { code: 0 });
-      }
-    }
-    conn.sessions.clear();
-    this.closeConnectionTunnels(conn);
-    this.connections.delete(request.connectionId);
-    if (this.activeConnectionId === request.connectionId) {
-      this.activeConnectionId = null;
-    }
-    try { conn.client.end(); } catch {}
-    // A disconnect during the proxy handshake has no ssh2 client to end yet.
-    try { conn.pendingSocket?.destroy?.(); } catch {}
-    conn.pendingSocket = undefined;
-    for (const hop of conn.hops ?? []) { try { hop.end(); } catch {} }
-    conn.hops = [];
-    return { ok: true, value: { disconnected: true } };
   }
 
   appendSessionOutput(session, text, { capture = true, observePrompt = true } = {}) {

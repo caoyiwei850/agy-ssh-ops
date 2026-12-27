@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { AntigravitySshApi } from "../src/client/mcp-api.js";
+import { readdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -69,14 +70,14 @@ async function connectMcpClient(dataDir) {
   return { client, transport };
 }
 
-test("Phase 2: Real MCP stdio server exposes entrypoints, 41 model tools, 5 app-only tools, resources, approval gate, and local SFTP transfer", async () => {
+test("Phase 2: Real MCP stdio server exposes entrypoints, 41 model tools, 5 app-only tools, resources, approval gate, and local SFTP transfer", async t => {
   const sshd = await startTestSshd();
   const dataDir = makeTempDir("agy-phase2-data-");
   const transferDir = makeTempDir("agy-phase2-transfer-");
   const { client, transport } = await connectMcpClient(dataDir);
 
   try {
-    // 1. Tool inventory & metadata verification
+    // 1. Tool inventory & metadata verification (v0.2.0: 2 entrypoints + 41 model + 6 app-only)
     const { tools } = await client.listTools();
     assert.equal(tools.length, 49, `Expected 49 total tools (2 entrypoints + 41 model + 6 app-only), got ${tools.length}`);
 
@@ -92,7 +93,7 @@ test("Phase 2: Real MCP stdio server exposes entrypoints, 41 model tools, 5 app-
     const appOnlyTools = tools.filter((t) => Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === "app");
     assert.equal(appOnlyTools.length, 6);
 
-    // 2. MCP App UI resources
+    // 2. MCP App UI resources (aux_pane right terminal + global left config workbench)
     const { resources } = await client.listResources();
     assert.equal(resources.length, 2);
     const panelRes = await client.readResource({ uri: "ui://ssh-ops/panel.html" });
@@ -237,6 +238,8 @@ test("Phase 2: Real MCP stdio server exposes entrypoints, 41 model tools, 5 app-
     assert.equal(downRes.structuredContent.value.sha256, expectedHash);
     assert.equal(readFileSync(dstFile).equals(payload), true);
 
+    await t.test("chunked MCP transfers, lost acknowledgements, cancellation and overwrite", () => checkBrowserTransfers(client, connectionId, sshd.sftpRoot));
+
     // 8. Entrypoint open tool works with empty `{}`
     const openTerm = await client.callTool({ name: "ssh_ops_open_terminal", arguments: {} });
     assert.equal(openTerm.isError ?? false, false);
@@ -250,3 +253,45 @@ test("Phase 2: Real MCP stdio server exposes entrypoints, 41 model tools, 5 app-
     rmSync(transferDir, { recursive: true, force: true });
   }
 });
+
+async function checkBrowserTransfers(client, connectionId, root) {
+  let drop = true;
+  const api = new AntigravitySshApi({ async callServerTool(request) {
+    const result = await client.callTool(request);
+    if (drop && request.arguments.args.action === "chunk" && result.structuredContent?.ok) {
+      drop = false;
+      throw new Error("simulate lost chunk acknowledgement");
+    }
+    return result;
+  } });
+  const payload = Buffer.alloc(5 * 1024 * 1024 + 17);
+  for (let i = 0; i < payload.length; i++) payload[i] = i % 251;
+  const file = new Blob([payload]);
+  file.arrayBuffer = () => assert.fail("unexpected whole-file read");
+  const progress = [];
+  const path = "/large.bin";
+  const local = join(root, "large.bin");
+  await api.sftpUploadFile(connectionId, path, file, sent => progress.push(sent));
+  assert.equal(drop, false);
+  assert.equal(progress.at(-1), payload.length);
+  assert.ok(progress.length > 20);
+  assert.ok(readFileSync(local).equals(payload));
+  const blob = await api.sftpDownloadFile(connectionId, path);
+  assert.ok(Buffer.from(await blob.arrayBuffer()).equals(payload));
+  const pieces = [];
+  let closed = false;
+  const sink = { async createWritable() { return {
+    write: async bytes => pieces.push(bytes), close: async () => { closed = true; }, abort: async () => {}
+  }; } };
+  await api.sftpDownloadFile(connectionId, path, sink);
+  assert.ok(closed && Buffer.concat(pieces).equals(payload));
+  await assert.rejects(api.sftpUploadFile(connectionId, path, new Blob(["conflict"])), { code: "target-exists" });
+  const abort = new AbortController();
+  await assert.rejects(api.sftpUploadFile(connectionId, path, file, n => {
+    if (n) abort.abort();
+  }, abort.signal, { overwrite: true }), { name: "AbortError" });
+  assert.ok(readFileSync(local).equals(payload));
+  assert.ok(!readdirSync(root).some(name => name.startsWith(".agy-upload-")));
+  await api.sftpUploadFile(connectionId, path, new Blob([]), null, null, { overwrite: true });
+  assert.equal(readFileSync(local).length, 0);
+}

@@ -1,3 +1,4 @@
+import { startPoll } from "./poll.js";
 import { confirmAction } from "./confirm-action.js";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics.jsx";
 /**
@@ -133,19 +134,13 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
     // The connected badge reflects live server-side connections, which also
     // change from outside this page (SSH panel ×, agent, disconnects). Poll
     // so the badge and its 断开 control never go stale.
-    let checking = false;
-    const refreshStatus = async () => {
-      if (checking || document.hidden) return;
-      checking = true;
-      try {
-        const { profileIds } = await api.profileConnectionStatus();
-        if (alive) setConnectedProfiles(new Set(profileIds));
-      } catch { /* Keep the last known connection status. */ }
-      finally { checking = false; }
-    };
-    void refreshStatus();
-    const timer = setInterval(refreshStatus, 5000);
-    return () => { alive = false; clearInterval(timer); };
+    const stop = startPoll(async signal => {
+      if (document.hidden) return false;
+      const { profileIds } = await api.profileConnectionStatus();
+      if (!signal.aborted) setConnectedProfiles(new Set(profileIds));
+      return profileIds.length > 0;
+    }, 5000, { idleMax: 10000 });
+    return () => { alive = false; stop(); };
   }, [api]);
 
   const toggleAgentAutoConnect = async (event) => {

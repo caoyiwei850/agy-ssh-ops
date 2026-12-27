@@ -17,7 +17,7 @@ function encodeBase64(text) {
   return encodeBase64Bytes(new TextEncoder().encode(text));
 }
 
-function encodeBase64Bytes(bytes) {
+export function encodeBase64Bytes(bytes) {
   let binary = "";
   const CHUNK = 0x8000;
   for (let i = 0; i < bytes.length; i += CHUNK) {
@@ -30,7 +30,7 @@ function decodeBase64(data) {
   return new TextDecoder().decode(decodeBase64Bytes(data));
 }
 
-function decodeBase64Bytes(data) {
+export function decodeBase64Bytes(data) {
   const binary = atob(data);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -186,8 +186,18 @@ export class SshApi {
     return this.call("groupDelete", { groupId });
   }
 
-  openSession(connectionId, cols, rows) {
-    return this.call("openSession", { connectionId, cols, rows });
+  openSession(connectionId, cols, rows, options = {}) {
+    const request = { connectionId, cols, rows };
+    if (typeof options.conversationId === "string" && options.conversationId.length > 0) {
+      request.conversationId = options.conversationId;
+    }
+    if (typeof options.adoptSessionId === "string" && options.adoptSessionId.length > 0) {
+      request.adoptSessionId = options.adoptSessionId;
+    }
+    if (options.openedBy === "panel" || options.openedBy === "agent") {
+      request.openedBy = options.openedBy;
+    }
+    return this.call("openSession", request);
   }
 
   async write(sessionId, text) {
@@ -199,7 +209,11 @@ export class SshApi {
   }
 
   batchTaskList() {
-    return this.call("batchTaskList", {});
+    // The badge and the dialog can request the same snapshot concurrently.
+    this.pendingBatchList ??= this.call("batchTaskList", {}).finally(() => {
+      this.pendingBatchList = null;
+    });
+    return this.pendingBatchList;
   }
 
   batchRun(batchId, profileIds) {
@@ -211,8 +225,11 @@ export class SshApi {
   }
 
 
-  async read(sessionId, timeoutMs = 300, after) {
-    const value = await this.call("read", { sessionId, timeoutMs, ...(after === undefined ? {} : { after }) });
+  async read(sessionId, timeoutMs = 300, after, { attach = false } = {}) {
+    const request = { sessionId, timeoutMs };
+    if (after !== undefined) request.after = after;
+    else if (attach) request.attach = true;
+    const value = await this.call("read", request);
     return {
       data: value.data ? decodeBase64(value.data) : "",
       exit: value.exit,
@@ -282,38 +299,12 @@ export class SshApi {
     return { ...value, data: decodeBase64Bytes(value.data) };
   }
 
-  sftpWriteFile(connectionId, path, bytes) {
-    return this.call("sftpWriteFile", { connectionId, path, data: encodeBase64Bytes(bytes) });
+  sftpWriteFile(connectionId, path, bytes, overwrite = true) {
+    return this.call("sftpWriteFile", { connectionId, path, overwrite, data: encodeBase64Bytes(bytes) });
   }
 
   sftpEditorSave(connectionId, path, expected, bytes) {
     return this.call("sftpEditorSave", { connectionId, path, expected: encodeBase64Bytes(expected), data: encodeBase64Bytes(bytes) });
-  }
-
-  /** Stream a browser File and report bytes sent to the host. Resolves after SFTP closes. */
-  sftpUploadFile(connectionId, path, file, onProgress, signal, { overwrite = true } = {}) {
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      const query = new URLSearchParams({ connectionId, path });
-      if (!overwrite) query.set("overwrite", "false");
-      xhr.open("PUT", `/ssh-ops/stream/file?${query}`);
-      xhr.upload.onprogress = (event) => onProgress?.(event.loaded, file.size);
-      xhr.upload.onload = () => onProgress?.(file.size, file.size);
-      xhr.onerror = () => reject(new SshApiError("upload-network", "Upload connection failed"));
-      xhr.onabort = () => reject(new SshApiError("upload-cancelled", "Upload cancelled"));
-      xhr.onload = () => {
-        let reply;
-        try { reply = JSON.parse(xhr.responseText); } catch {}
-        if (xhr.status === 200 && reply?.ok === true) resolve(reply.value);
-        else if (xhr.status === 404 && !reply) reject(new SshApiError("stream-unavailable", "Streaming upload is unavailable"));
-        else reject(new SshApiError(reply?.error?.code ?? "upload-failed", reply?.error?.message ?? `Upload failed (HTTP ${xhr.status})`));
-      };
-      const abort = () => xhr.abort();
-      if (signal?.aborted) { reject(new SshApiError("upload-cancelled", "Upload cancelled")); return; }
-      signal?.addEventListener("abort", abort, { once: true });
-      xhr.addEventListener("loadend", () => signal?.removeEventListener("abort", abort));
-      xhr.send(file);
-    });
   }
 
   async scpReadFile(connectionId, path, maxBytes) {

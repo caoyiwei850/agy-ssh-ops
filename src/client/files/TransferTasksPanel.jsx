@@ -13,11 +13,7 @@ export function TransferTasksPanel({
   checkpoints,
   agentTasks,
   agentActionId,
-  favoritesStorageKey,
-  persistDownloads,
-  setPersistDownloads,
   onClearFinished,
-  onResumeCheckpoint,
   onRefreshCheckpoints,
   onAgentTaskAction,
   onError
@@ -33,13 +29,10 @@ export function TransferTasksPanel({
         </select>
         {tasks.some((task) => task.status !== "running") && <button style={filesStyles.btnTiny} onClick={onClearFinished}>{t("清除浏览器已结束任务")}</button>}
       </div>
-      {typeof globalThis.showSaveFilePicker === "function" && <div style={filesStyles.compatNotice}>
-        <label><input type="checkbox" checked={persistDownloads} onChange={(event) => setPersistDownloads(event.target.checked)} /> {t("允许下载跨重启续传")}</label>
-        {(persistDownloads || checkpoints.length > 0) && <div>{t("未完成的文件会以明文保存在此浏览器的本地存储中，占用磁盘空间；请在完成后或不再需要时清理。")}</div>}
-        {direction !== "upload" && checkpoints.filter((checkpoint) => !tasks.some((task) => task.checkpointId === checkpoint.id && task.status === "running")).map((checkpoint) => <div key={checkpoint.id} style={filesStyles.inlineForm}>
-          <span title={checkpoint.path}>{t("下载续传")} · {checkpoint.identity.replace("dsh-ssh-ops:sftp-favorites:", "")} · {checkpoint.path} · {formatSize(checkpoint.offset)} / {formatSize(checkpoint.total)}</span>
-          <button type="button" style={filesStyles.btnTiny} disabled={checkpoint.identity !== favoritesStorageKey} onClick={() => { void onResumeCheckpoint(checkpoint); }}>{t("续传")}</button>
-          {checkpoint.identity !== favoritesStorageKey && <span>{t("切换到原服务器后可续传")}</span>}
+      {direction !== "upload" && checkpoints.length > 0 && <div style={filesStyles.compatNotice}>
+        <div>{t("未完成的文件会以明文保存在此浏览器的本地存储中，占用磁盘空间；请在完成后或不再需要时清理。")}</div>
+        {checkpoints.map((checkpoint) => <div key={checkpoint.id} style={filesStyles.inlineForm}>
+          <span title={checkpoint.path}>{checkpoint.path} · {formatSize(checkpoint.offset)} / {formatSize(checkpoint.total)}</span>
           <button type="button" style={filesStyles.btnTiny} onClick={() => {
             if (!globalThis.confirm?.(t("删除本地未完成的下载？"))) return;
             void withDownloadLock(checkpoint.id, () => deleteDownloadCheckpoint(checkpoint.id)).then(() => onRefreshCheckpoints()).catch((err) => onError(err.message));
@@ -60,12 +53,9 @@ export function TransferTasksPanel({
         </div>;
       })}
       {tasks.filter((task) => direction === "all" || task.kind === direction).map((task) => <div key={task.id} style={filesStyles.uploadProgress} role="status">
-        <span>{task.kind === "upload" ? t("上传") : t("下载")} · {task.name} · {task.server && `${task.server} · `}{task.status === "running" ? (task.resuming ? t("正在验证并续传…") : task.verifying ? t("正在计算远端校验值…") : task.writing ? t("远端写入中") : t("进行中")) : task.status === "done" ? t("已完成") : task.status === "cancelled" ? t("已取消") : t("失败")} {task.skipped > 0 && t(`已跳过 ${task.skipped} 个文件`)} {task.error || ""}</span>
-        {task.status === "running" && !task.verifying && !task.resuming && task.kind === "download" && task.speed > 0 && <span>{formatSize(task.sent)}{task.total != null ? ` / ${formatSize(task.total)}` : ""} · {formatSize(task.speed)}/s{task.total != null && task.sent < task.total ? ` · ${t("剩余约")} ${Math.ceil((task.total - task.sent) / task.speed)}s` : ""}</span>}
-        {task.status === "running" && (task.verifying || task.resuming
-          ? <><progress aria-label={t("正在计算远端校验值…")} value={task.verification?.total > 0 ? Math.min(task.verification.bytes, task.verification.total) : undefined} max={task.verification?.total || 1} />
-            {task.verification?.total > 0 && <span>{formatSize(task.verification.bytes)} / {formatSize(task.verification.total)}</span>}</>
-          : task.total != null && <progress value={task.sent} max={Math.max(task.total, 1)} />)}
+        <span>{task.kind === "upload" ? t("上传") : t("下载")} · {task.name}{task.current && task.current !== task.name && ` · ${task.current}`} · {task.server && `${task.server} · `}{task.status === "running" ? (task.writing ? t("远端写入中") : t("进行中")) : task.status === "done" ? t("已完成") : task.status === "cancelled" ? t("已取消") : t("失败")} {task.skipped > 0 && t(`已跳过 ${task.skipped} 个文件`)} {task.error || ""}</span>
+        {task.status === "running" && task.speed > 0 && <span>{formatSize(task.sent)}{task.total != null ? ` / ${formatSize(task.total)}` : ""} · {formatSize(task.speed)}/s{task.total != null && task.sent < task.total ? ` · ${t("剩余约")} ${Math.ceil((task.total - task.sent) / task.speed)}s` : ""}</span>}
+        {task.status === "running" && task.total != null && <progress value={task.sent} max={Math.max(task.total, 1)} />}
         {task.status === "running" && task.cancellable && <button style={filesStyles.btnTiny} onClick={task.cancel}>{t("取消")}</button>}
       </div>)}
       {!tasks.some((task) => direction === "all" || task.kind === direction) && (direction === "download" || agentTasks.length === 0) && (direction === "upload" || checkpoints.length === 0) && <div>{t("暂无传输任务")}</div>}

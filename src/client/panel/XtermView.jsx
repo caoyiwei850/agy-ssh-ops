@@ -21,11 +21,11 @@ const { useEffect, useRef, useState } = React;
 let terminalFontSize = loadTerminalFontSize();
 const terminalFontSizeListeners = new Set();
 
-function applyTerminalFontSize(size) {
+function applyTerminalFontSize(size, persist = true) {
   const next = clampFontSize(size);
   if (next === terminalFontSize) return;
   terminalFontSize = next;
-  saveTerminalFontSize(next);
+  if (persist) saveTerminalFontSize(next);
   terminalPool.forEachTerm((term) => { term.options.fontSize = next; });
   for (const listener of terminalFontSizeListeners) listener();
 }
@@ -105,6 +105,8 @@ export function XtermView({ api, sessionId, connectionId }) {
 
   useEffect(() => {
     ensureStyles();
+    // Re-read after ServerBackedStorage hydrates globalThis.localStorage.
+    applyTerminalFontSize(loadTerminalFontSize(), false);
     const container = containerRef.current;
     if (!container) return undefined;
     const owner = { sessionId };
@@ -260,7 +262,8 @@ export function XtermView({ api, sessionId, connectionId }) {
       let errorBackoff = 0;
       while (alive) {
         try {
-          const { data, exit, startOffset, offset } = await api.read(sessionId, 300, entry.offset);
+          const attach = entry.offset === undefined;
+          const { data, exit, startOffset, offset } = await api.read(sessionId, 300, entry.offset, { attach });
           if (!alive) return;
           errorBackoff = 0;
           if (showItem({ data, exit, startOffset, offset })) return;

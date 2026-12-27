@@ -1,3 +1,4 @@
+import {currentPin} from './current-conversation.js';
 /**
  * App-only MCP tools (`_meta.ui.visibility = ["app"]`).
  *
@@ -9,6 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, readFileSync } from "node:fs";
 import { mkdir, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { browserTransferSchema } from "../service/browser-transfers.js";
 import { DESCRIPTORS } from "../descriptors.js";
 import { credentialRef } from "../host/credentials-store.js";
 import { fail } from "../envelope.js";
@@ -180,6 +182,14 @@ async function handleLocalDownload(service, { connectionId, localPath, remotePat
 export async function handleAppOnlyTool({ name, args = {}, service, approvalGate, onToolsChanged }) {
   if (name === "ssh_ops_ui_rpc") {
     const method = args.method;
+    if (method === "currentConversation" || method === "toggleCurrentPin") {
+      return wrapAppEnvelope(await currentPin(service, args));
+    }
+    if (method === "browserTransfer") {
+      const request = browserTransferSchema.safeParse(args.args);
+      if (!request.success) return wrapAppEnvelope({ ok: false, error: fail("invalid-arguments", "Invalid transfer parameters") });
+      return wrapAppEnvelope(await service.browserTransfers.request(request.data));
+    }
     if (typeof method !== "string" || !RPC_SCHEMAS.has(method)) {
       return wrapAppEnvelope({ ok: false, error: fail("unknown-method", `Unknown or disallowed RPC method "${method}"`) });
     }
@@ -200,10 +210,10 @@ export async function handleAppOnlyTool({ name, args = {}, service, approvalGate
       parsedArgs = parsed.data;
     }
     try {
-      const prevGroups = JSON.stringify(service.configuredToolGroups?.() ?? {});
+      const trackGroups = method === "agentSettingsSave" && typeof onToolsChanged === "function";
+      const prevGroups = trackGroups && JSON.stringify(service.configuredToolGroups?.() ?? {});
       const envelope = await fn.call(service, parsedArgs);
-      const nextGroups = JSON.stringify(service.configuredToolGroups?.() ?? {});
-      if (method === "agentSettingsSave" && prevGroups !== nextGroups && typeof onToolsChanged === "function") {
+      if (trackGroups && prevGroups !== JSON.stringify(service.configuredToolGroups?.() ?? {})) {
         onToolsChanged();
       }
       return wrapAppEnvelope(envelope);
