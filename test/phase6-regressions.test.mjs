@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { OperatorApprovalGate } from "../src/mcp/approval-gate.js";
 import { AntigravitySshApi } from "../src/client/mcp-api.js";
 import { BrowserTransfers, browserTransferSchema } from "../src/service/browser-transfers.js";
+import { TransferTasks } from "../src/transfer-tasks.js";
+import { formatEta } from "../src/client/files/helpers.js";
 
 import { startPoll } from "../src/client/poll.js";
 import { startAgentConnectionPoll } from "../src/client/agent-connection-poll.js";
@@ -174,4 +176,178 @@ test("cancelled downloads abort the writable and never finalize a partial file",
   await assert.rejects(api.sftpDownloadFile("id", "/sample", destination, null, controller.signal), { name: "AbortError" });
   assert.ok(aborted);
   assert.deepEqual(actions, ["download", "chunk", "cancel"]);
+});
+
+test("formatEta formats seconds, minutes, and hours cleanly", () => {
+  assert.equal(formatEta(0.2), "1s");
+  assert.equal(formatEta(59), "59s");
+  assert.equal(formatEta(60), "1m");
+  assert.equal(formatEta(90), "1m 30s");
+  assert.equal(formatEta(3600), "1h");
+  assert.equal(formatEta(3660), "1h 1m");
+});
+
+test("transfer journal reclaims dead locks and never deletes a live foreign lock", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-journal-lock-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const journalPath = join(dir, "transfers.json");
+  const lockPath = `${journalPath}.lock`;
+
+  const dead = spawnSync(process.execPath, ["-e", ""]);
+  assert.ok(dead.pid);
+  writeFileSync(lockPath, JSON.stringify({ pid: dead.pid, token: "stale", createdAt: Date.now() }));
+  const tasks = new TransferTasks({ journalPath });
+  const task = tasks.start({
+    identity: '["host",22,"user",null,[]]',
+    source: "/local/a.bin",
+    target: "/remote/a.bin",
+    partial: "/remote/.a.bin.part",
+    total: 100,
+    checkpoint: 0,
+    digest: "abc"
+  });
+  await tasks.persist();
+  assert.ok(!existsSync(lockPath));
+  assert.equal(JSON.parse(readFileSync(journalPath, "utf8"))[0].id, task.id);
+
+  // Spawn a live sibling process holding both the lock file and an active journal entry.
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => { try { child.kill("SIGKILL"); } catch {} });
+  const foreignLock = JSON.stringify({ pid: child.pid, token: "foreign-token", createdAt: Date.now() });
+  writeFileSync(lockPath, foreignLock);
+
+  const contender = new TransferTasks({ journalPath });
+  contender.start({
+    identity: '["host",22,"user",null,[]]',
+    source: "/local/b.bin",
+    target: "/remote/b.bin",
+    partial: "/remote/.b.bin.part",
+    total: 200,
+    checkpoint: 0,
+    digest: "def"
+  });
+  const pending = contender.persist();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(readFileSync(lockPath, "utf8"), foreignLock);
+
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  child.kill("SIGKILL");
+  await exited;
+  await pending;
+  assert.ok(!existsSync(lockPath));
+  assert.equal(JSON.parse(readFileSync(journalPath, "utf8")).length, 2);
+});
+
+test("transfer journal refuses to overwrite an active transfer owned by another live process", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-journal-owner-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const journalPath = join(dir, "transfers.json");
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => { try { child.kill("SIGKILL"); } catch {} });
+
+  const sharedId = "shared-active-id";
+  writeFileSync(journalPath, JSON.stringify([{
+    id: sharedId,
+    identity: '["host",22,"user",null,[]]',
+    source: "/local/a.bin",
+    target: "/remote/a.bin",
+    partial: "/remote/.a.bin.part",
+    total: 100,
+    checkpoint: 10,
+    digest: "abc",
+    status: "running",
+    ownerPid: child.pid,
+    ownerToken: "other-owner"
+  }]));
+
+  const tasks = new TransferTasks({ journalPath });
+  tasks.ownedIds.add(sharedId);
+  tasks.entries.set(sharedId, { id: sharedId, status: "cancelled" });
+  await assert.rejects(tasks.persist(), /Transfer is active in another SSH Ops process/);
+  assert.ok(!existsSync(`${journalPath}.lock`));
+});
+
+test("transfer checkpoints coalesce over interval and flush immediately at 4 MiB", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-journal-cp-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const journalPath = join(dir, "transfers.json");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  const tasks = new TransferTasks({ journalPath });
+  const saves = [];
+  const origPersist = tasks.persist.bind(tasks);
+  tasks.persist = () => {
+    saves.push(tasks.entries.get(task.id).checkpoint);
+    return origPersist();
+  };
+  const task = tasks.start({
+    identity: '["host",22,"user",null,[]]',
+    source: "/local/big.bin",
+    target: "/remote/big.bin",
+    partial: "/remote/.big.bin.part",
+    total: 10 * 1024 * 1024,
+    checkpoint: 0,
+    digest: "xyz"
+  });
+  tasks.beginAttempt(task);
+  tasks.progress(task, 1024);
+  tasks.progress(task, 2048);
+  assert.equal(saves.length, 0);
+  t.mock.timers.tick(1999);
+  assert.equal(saves.length, 0);
+  t.mock.timers.tick(1);
+  await flush();
+  await tasks.writeQueue;
+  assert.deepEqual(saves, [2048]);
+  assert.equal(JSON.parse(readFileSync(journalPath, "utf8"))[0].checkpoint, 2048);
+
+  tasks.progress(task, 2048 + 4 * 1024 * 1024);
+  await flush();
+  await tasks.writeQueue;
+  assert.deepEqual(saves, [2048, 2048 + 4 * 1024 * 1024]);
+  assert.equal(JSON.parse(readFileSync(journalPath, "utf8"))[0].checkpoint, 2048 + 4 * 1024 * 1024);
+});
+
+test("transfer persist preserves completions and removals recorded during async rename", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-journal-race-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const journalPath = join(dir, "transfers.json");
+  const tasks = new TransferTasks({ journalPath });
+  const task = tasks.start({
+    identity: '["host",22,"user",null,[]]',
+    source: "/local/race.bin",
+    target: "/remote/race.bin",
+    partial: "/remote/.race.bin.part",
+    total: 100,
+    checkpoint: 50,
+    digest: "race"
+  });
+
+  const started = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const origReplace = tasks.replaceJournal.bind(tasks);
+  let intercepted = false;
+  tasks.replaceJournal = async (records) => {
+    if (!intercepted) {
+      intercepted = true;
+      started.resolve();
+      await gate.promise;
+    }
+    return origReplace(records);
+  };
+
+  const first = tasks.persist();
+  await started.promise;
+  // Task completes and another stale ID is removed while the snapshot rename is in flight.
+  task.status = "done";
+  tasks.removedIds.add("late-removal");
+  gate.resolve();
+  await first;
+
+  assert.ok(tasks.ownedIds.has(task.id));
+  assert.ok(tasks.removedIds.has("late-removal"));
+  await tasks.persist();
+  assert.ok(!tasks.ownedIds.has(task.id));
+  assert.ok(!tasks.removedIds.has("late-removal"));
+  assert.deepEqual(JSON.parse(readFileSync(journalPath, "utf8")), []);
 });

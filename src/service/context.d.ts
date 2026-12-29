@@ -21,6 +21,7 @@ declare module "../index.js" {
     remoteWorkspacePromptFor: RemoteWorkspaceMethods["remoteWorkspacePromptFor"];
     resolveCredentialAuth: ConnectionMethods["resolveCredentialAuth"];
     connectInternal: ConnectionMethods["connectInternal"];
+    openUploadConnection: ConnectionMethods["openUploadConnection"];
     log: ConnectionMethods["log"];
     closeConnectionTunnels: ConnectionLifecycleMethods["closeConnectionTunnels"];
     ensureAlive: ConnectionLifecycleMethods["ensureAlive"];

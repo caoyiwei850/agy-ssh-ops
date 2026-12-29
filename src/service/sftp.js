@@ -297,15 +297,27 @@ export class SftpMethods {
   }
 
   /** Bound a remote SFTP operation without assuming the server will reply. */
-  async sftpDeadline(operation) {
+  async sftpDeadline(operation, signal = undefined) {
     const timeoutMs = Math.max(1, this.config?.sftpOperationTimeoutMs ?? 30000);
     let timer;
+    let onAbort;
     try {
-      return await Promise.race([
+      const races = [
         operation,
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`SFTP operation timed out after ${timeoutMs} ms`)), timeoutMs); })
-      ]);
-    } finally { clearTimeout(timer); }
+      ];
+      if (signal) {
+        if (signal.aborted) throw signal.reason ?? new Error("Upload cancelled");
+        races.push(new Promise((_, reject) => {
+          onAbort = () => reject(signal.reason ?? new Error("Upload cancelled"));
+          signal.addEventListener("abort", onAbort, { once: true });
+        }));
+      }
+      return await Promise.race(races);
+    } finally {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
   }
 
   /** Move a single approved target to a unique trash path using SFTP, without a shell. */
