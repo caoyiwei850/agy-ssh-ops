@@ -1,7 +1,7 @@
 {
   "name": "ssh-ops",
   "displayName": "SSH Ops",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Interactive SSH terminal, SFTP file manager, port forwarding, session logs, and multi-engine database workbench for Antigravity.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
