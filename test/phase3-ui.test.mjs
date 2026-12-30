@@ -231,7 +231,7 @@ test("Workbench policy changes require in-app confirmation and persist through U
   }
 });
 
-test("file pane shows download progress and cancels the selected task", async () => {
+async function filePane(t) {
   const { build } = await import("esbuild");
   const { outputFiles } = await build({
     stdin: { resolveDir: process.cwd(), contents: `
@@ -245,6 +245,10 @@ test("file pane shows download progress and cancels the selected task", async ()
   });
   const dom = new JSDOM('<div id="root"></div>', { runScripts: "outside-only", url: "https://localhost/" });
   const { window } = dom;
+  t.after(() => {
+    window.root?.unmount();
+    window.close();
+  });
   const find = async selector => {
     for (let i = 0; i < 100; i++) {
       const el = window.document.querySelector(selector);
@@ -253,29 +257,88 @@ test("file pane shows download progress and cancels the selected task", async ()
     }
     assert.fail("Missing " + selector);
   };
+  return { window, find, mount: () => window.eval(outputFiles[0].text) };
+}
+
+test("file pane shows download progress and cancels the selected task", async t => {
+  const { window, find, mount } = await filePane(t);
   let signal;
+  const handle = {};
+  window.showSaveFilePicker = async () => handle;
   window.api = {
     list: async () => ({ connections: [] }),
     sftpList: async () => ({ entries: [{ name: "large.bin", size: 8388608, isDirectory: false }] }),
     sftpDownloadFile: async (connectionId, path, destination, report, controllerSignal) => {
+      assert.equal(destination, handle);
       signal = controllerSignal;
       report(262144, 8388608);
       return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
     }
   };
-  try {
-    window.eval(outputFiles[0].text);
-    const row = await find('[title^="large.bin"]');
-    row.dispatchEvent(new window.MouseEvent("dblclick", { bubbles: true }));
-    const progress = await find("section progress");
-    assert.equal(progress.value, 262144);
-    assert.equal(progress.max, 8388608);
-    progress.parentElement.querySelector("button").click();
-    assert.equal(signal.aborted, true);
-    await find("section [role=status]:not(:has(progress))");
-    assert.equal(window.document.querySelector("[role=alert]"), null);
-  } finally {
-    window.root?.unmount();
-    window.close();
-  }
+  mount();
+  const row = await find('[title^="large.bin"]');
+  row.dispatchEvent(new window.MouseEvent("dblclick", { bubbles: true }));
+  const progress = await find("section progress");
+  assert.equal(progress.value, 262144);
+  assert.equal(progress.max, 8388608);
+  progress.parentElement.querySelector("button").click();
+  assert.equal(signal.aborted, true);
+  await find("section [role=status]:not(:has(progress))");
+  assert.equal(window.document.querySelector("[role=alert]"), null);
+});
+
+test("SecurityError prompts on the host before packing and cancellation starts no task", async t => {
+  const { window, find, mount } = await filePane(t);
+  const pending = Promise.withResolvers();
+  const localPath = "/tmp/chosen.tar.gz";
+  const calls = [];
+  window.showSaveFilePicker = async () => { throw new window.DOMException("iframe", "SecurityError"); };
+  window.api = {
+    sftpList: async () => ({ entries: [{ name: "folder", isDirectory: true }] }),
+    pickSavePath: async ({ suggestedName }) => {
+      calls.push(suggestedName);
+      return calls.length === 1 ? { cancelled: true } : { path: localPath };
+    },
+    localDownload: async args => { calls.push({ ...args }); return pending.promise; },
+    sftpDownloadFile: () => calls.push("unexpected browser download")
+  };
+  mount();
+  (await find('[title^="folder"]')).click();
+  const download = await find('button[title*=".tar.gz"]');
+  download.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["folder.tar.gz"]);
+  assert.equal(window.document.querySelector("section [role=status]"), null);
+  download.click();
+  const running = await find("section [role=status]:has(progress)");
+  assert.deepEqual(calls, ["folder.tar.gz", "folder.tar.gz", {
+    connectionId: "test", remotePath: "/folder", localPath, overwrite: true
+  }]);
+  assert.match(running.textContent, /远端打包中/);
+  assert.equal(running.querySelector("button"), null);
+  pending.resolve({ bytes: 42, localPath });
+  const done = await find("section [role=status]:not(:has(progress))");
+  assert.ok(done.textContent.includes("已保存至 " + localPath));
+  assert.equal(calls.length, 3);
+});
+
+test("file pane refuses silent downloads without a picker and reports host download failures", async t => {
+  const { window, find, mount } = await filePane(t);
+  const calls = [];
+  window.api = {
+    sftpList: async () => ({ entries: [{ name: "file.txt", isDirectory: false, size: 42 }] }),
+    sftpDownloadFile: () => calls.push("unexpected browser download")
+  };
+  mount();
+  const row = await find('[title^="file.txt"]');
+  const download = () => row.dispatchEvent(new window.MouseEvent("dblclick", { bubbles: true }));
+  download();
+  assert.match((await find("[role=alert]")).textContent, /保存对话框/);
+  assert.deepEqual(calls, []);
+  window.api.pickSavePath = async ({ suggestedName }) => ({ path: "/tmp/" + suggestedName });
+  window.api.localDownload = async args => { calls.push({ ...args }); throw new Error("disk full"); };
+  download();
+  assert.match((await find("section [role=status]")).textContent, /失败.*disk full/);
+  assert.match((await find("[role=alert]")).textContent, /disk full/);
+  assert.deepEqual(calls, [{ connectionId: "test", remotePath: "/file.txt", localPath: "/tmp/file.txt", overwrite: true }]);
 });

@@ -112,6 +112,10 @@ export class ShellIntegrationTracker {
       commands: 0
     };
     this.carry = "";
+    // Internal PTY guards only. atPrompt is also false during normal input
+    // (B) and before any markers have arrived.
+    this.commandRunning = false;
+    this.alternateScreen = false;
   }
 
   /**
@@ -127,6 +131,13 @@ export class ShellIntegrationTracker {
       if (escapeAt < 0) return this;
       const next = buffer.slice(escapeAt);
       if (next === "\x1b") { this.carry = next; return this; }          // possibly OSC split after ESC
+      // Full-screen programs such as vim can take over an otherwise idle
+      // PTY without emitting OSC 133. Allow the mode switch to span chunks.
+      if (next.startsWith("\x1b[")) {
+        if (/^\x1b\[(?:\?\d{0,4})?$/.test(next)) { this.carry = next; return this; }
+        const mode = /^\x1b\[\?(?:47|1047|1049)([hl])/.exec(next);
+        if (mode) this.alternateScreen = mode[1] === "h";
+      }
       if (!next.startsWith(OSC_START)) {
         // Not an OSC introducer: drop one byte and keep scanning.
         buffer = buffer.slice(escapeAt + 1);
@@ -148,10 +159,14 @@ export class ShellIntegrationTracker {
     const rest = separator < 0 ? "" : payload.slice(separator + 1);
     if (code === "133") {
       const kind = rest.slice(0, 1);
-      if (kind === "A") { this.state.atPrompt = true; return; }
-      if (kind === "B") { this.state.atPrompt = false; return; }
-      if (kind === "C") { this.state.atPrompt = false; return; }
+      if (kind === "A") { this.commandRunning = false; this.state.atPrompt = true; return; }
+      // Some shells (e.g. PS1-injected OSC 133 hooks) emit 133;C before drawing
+      // the prompt and end the prompt with 133;B; reaching B means the shell is
+      // waiting for operator input, not running a foreground command.
+      if (kind === "B") { this.commandRunning = false; this.state.atPrompt = false; return; }
+      if (kind === "C") { this.commandRunning = true; this.state.atPrompt = false; return; }
       if (kind === "D") {
+        this.commandRunning = false;
         this.state.atPrompt = false;
         this.state.commands += 1;
         this.state.lastCommandAt = new Date().toISOString();

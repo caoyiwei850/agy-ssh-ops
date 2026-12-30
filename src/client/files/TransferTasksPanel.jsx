@@ -60,9 +60,10 @@ export function TransferTasksPanel({
         </div>;
       })}
       {tasks.filter((task) => direction === "all" || task.kind === direction).map((task) => <div key={task.id} style={filesStyles.uploadProgress} role="status">
-        <span>{task.kind === "upload" ? t("上传") : t("下载")} · {task.name}{task.current && task.current !== task.name && ` · ${task.current}`} · {task.server && `${task.server} · `}{task.status === "running" ? (task.writing ? t("远端写入中") : t("进行中")) : task.status === "done" ? t("已完成") : task.status === "cancelled" ? t("已取消") : t("失败")} {task.skipped > 0 && t(`已跳过 ${task.skipped} 个文件`)} {task.error || ""}</span>
+        <span>{task.kind === "upload" ? t("上传") : t("下载")} · {task.name}{task.current && task.current !== task.name && ` · ${task.current}`} · {task.server && `${task.server} · `}{task.status === "running" ? (task.packing ? t("远端打包中") : task.writing ? t("远端写入中") : t("进行中")) : task.status === "done" ? t("已完成") : task.status === "cancelled" ? t("已取消") : t("失败")} {task.skipped > 0 && t(`已跳过 ${task.skipped} 个文件`)} {task.error || ""}</span>
+        {task.status === "done" && task.localPath && <span style={{ overflowWrap: "anywhere" }}>{t("已保存至")} {task.localPath}</span>}
         {task.status === "running" && task.speed > 0 && <span>{formatSize(task.sent)}{task.total != null ? ` / ${formatSize(task.total)}` : ""}{transferRate(task)}</span>}
-        {task.status === "running" && task.total != null && <progress value={task.sent} max={Math.max(task.total, 1)} />}
+        {task.status === "running" && task.total != null && <progress value={task.packing || !task.cancellable && task.kind === "download" ? undefined : task.sent} max={Math.max(task.total, 1)} />}
         {task.status === "running" && task.cancellable && <button style={filesStyles.btnTiny} onClick={task.cancel}>{t("取消")}</button>}
       </div>)}
       {!tasks.some((task) => direction === "all" || task.kind === direction) && (direction === "download" || agentTasks.length === 0) && (direction === "upload" || checkpoints.length === 0) && <div>{t("暂无传输任务")}</div>}

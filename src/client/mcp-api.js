@@ -101,11 +101,19 @@ export class AntigravitySshApi extends SshApi {
     return unwrapToolEnvelope(result, "localUpload");
   }
 
+  async pickSavePath({ suggestedName }) {
+    const result = await this.app.callServerTool({
+      name: "ssh_ops_ui_local_transfer",
+      arguments: { action: "pick_save", suggestedName }
+    }, { timeout: 130000 });
+    return unwrapToolEnvelope(result, "pickSavePath");
+  }
+
   async localDownload({ connectionId, localPath, remotePath, overwrite = false }) {
     const result = await this.app.callServerTool({
       name: "ssh_ops_ui_local_transfer",
       arguments: { action: "download", connectionId, localPath, remotePath, overwrite }
-    });
+    }, { timeout: 30 * 60 * 1000 }); // One RPC covers both remote packing and streaming to disk.
     return unwrapToolEnvelope(result, "localDownload");
   }
 

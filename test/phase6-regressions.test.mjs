@@ -1,9 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { Readable } from "node:stream";
+import { handleAppOnlyTool } from "../src/mcp/app-tools.js";
+import { TerminalMethods } from "../src/service/terminal.js";
+import { ExecMethods } from "../src/service/exec.js";
+import { ExecPolicyMethods } from "../src/service/exec-policy.js";
+import { buildCwdAwareCommand, EXEC_CWD_MARKER } from "../src/exec-cwd.js";
+import { ShellIntegrationTracker, SHELL_FAMILY_PROBE, SHELL_INTEGRATION_ZSH_COMMAND } from "../src/shell-integration.js";
 import { OperatorApprovalGate } from "../src/mcp/approval-gate.js";
 import { AntigravitySshApi } from "../src/client/mcp-api.js";
 import { BrowserTransfers, browserTransferSchema } from "../src/service/browser-transfers.js";
@@ -350,4 +358,373 @@ test("transfer persist preserves completions and removals recorded during async 
   assert.ok(!tasks.ownedIds.has(task.id));
   assert.ok(!tasks.removedIds.has("late-removal"));
   assert.deepEqual(JSON.parse(readFileSync(journalPath, "utf8")), []);
+});
+
+test("checkInteractiveReady allows explicit sessionId even with extra PTYs and reports exact causes", () => {
+  const terminal = new TerminalMethods();
+  const s1 = { id: "s1", connectionId: "c1", ownerConversationId: "conv-a", exited: null, stream: {}, inputKnown: true, inputLine: "" };
+  const s2 = { id: "s2", connectionId: "c1", ownerConversationId: "conv-b", exited: null, stream: {}, inputKnown: true, inputLine: "" };
+  const s3 = { id: "s3", connectionId: "c1", ownerConversationId: "conv-a", exited: null, stream: {}, inputKnown: true, inputLine: "" };
+  const s4 = { id: "s4", connectionId: "c1", ownerConversationId: null, exited: null, stream: {}, inputKnown: true, inputLine: "" };
+  const conn = { dead: false, closing: false, sessions: new Set(["s1", "s2", "s3", "s4"]) };
+  terminal.sessions = new Map([["s1", s1], ["s2", s2], ["s3", s3], ["s4", s4]]);
+  terminal.connections = new Map([["c1", conn]]);
+
+  // Other PTYs on the same connection (other conversation, same conversation, or unowned/agent)
+  // are independent channels and must not block cd on an explicit target sessionId.
+  assert.equal(terminal.checkInteractiveReady("s1"), null);
+  assert.equal(terminal.checkInteractiveReady("s4"), null);
+
+  // Unknown input state returns a specific hint instead of the generic message.
+  s1.inputKnown = false;
+  assert.match(terminal.checkInteractiveReady("s1").message, /输入状态待确认/);
+
+  // Non-empty draft returns draft guidance.
+  s1.inputKnown = true;
+  s1.inputLine = "ls -la";
+  assert.match(terminal.checkInteractiveReady("s1").message, /未提交的输入草稿/);
+
+  // Closed session reports disconnected/exited.
+  s1.exited = { code: 0 };
+  assert.match(terminal.checkInteractiveReady("s1").message, /已退出或连接已断开/);
+});
+
+const cdRequest = { sessionId: "panel", path: "/opt" };
+const multipleShells = "ssh_exec: multiple interactive shells match this connection; continuing from the login directory\n";
+const busyShell = "ssh_exec: interactive shell is busy or non-interactive; continuing from the login directory candidates: bash(42 pgrp=42 tpgid=99)\n";
+
+function interactiveFixture({ shared = true, stderr = multipleShells, stdout = EXEC_CWD_MARKER + "\n" } = {}) {
+  const terminal = new TerminalMethods();
+  const writes = [];
+  const probes = [];
+  const conn = { client: {}, sessions: new Set(shared ? ["agent", "panel"] : ["panel"]) };
+  terminal.connections = new Map([["c1", conn]]);
+  terminal.sessions = new Map([...conn.sessions].map(id => [id, {
+    id, connectionId: "c1", exited: null, inputKnown: true, inputLine: "", inputRevision: 0,
+    shellIntegration: new ShellIntegrationTracker(),
+    stream: { write: text => writes.push([id, text]) }
+  }]));
+  terminal.pinnedTarget = () => undefined;
+  terminal.updateInputMirror = ExecPolicyMethods.prototype.updateInputMirror;
+  terminal.resolveLoginShell = ExecMethods.prototype.resolveLoginShell;
+  const probe = { exitCode: 0, stdout, stderr };
+  terminal.collectExecOutput = async (client, command, timeout) => {
+    if (command === "echo $SHELL") return { exitCode: 0, stdout: "Welcome\n/bin/bash\n" };
+    probes.push({ client, command, timeout });
+    return probe;
+  };
+  return { terminal, conn, panel: terminal.sessions.get("panel"), writes, probes, probe };
+}
+
+test("Files cd writes only to the requested PTY on a shared transport without OSC 133", async () => {
+  const { terminal, conn, writes, probes } = interactiveFixture();
+  terminal.sessions.get("agent").shellIntegration.feed("\x1b]133;C\x07");
+  assert.equal((await terminal.changeDirectory(cdRequest)).ok, true);
+  assert.deepEqual(probes, [{ client: conn.client, command: buildCwdAwareCommand(":"), timeout: 5000 }]);
+  assert.deepEqual(writes, [["panel", "cd -- '/opt'\r"]]);
+});
+
+test("Files cd tolerates login noise and a completed probe without /proc", async () => {
+  for (const encoded of ["", Buffer.from("/home/test\n").toString("base64")]) {
+    const { terminal, writes } = interactiveFixture({ shared: false, stderr: "", stdout: "Welcome\n" + EXEC_CWD_MARKER + encoded + "\n" });
+    assert.equal((await terminal.changeDirectory({ ...cdRequest, path: "/it's here" })).ok, true);
+    assert.deepEqual(writes, [["panel", "cd -- '/it'\\''s here'\r"]]);
+  }
+});
+
+test("single-shell status 3 blocks both cd and shell integration even when exec exits zero", async () => {
+  for (const action of ["changeDirectory", "enableShellIntegration"]) {
+    const { terminal, writes } = interactiveFixture({ shared: false, stderr: busyShell });
+    const result = await terminal[action](cdRequest);
+    assert.equal(result.error?.code, "terminal-busy");
+    assert.deepEqual(writes, []);
+  }
+});
+
+test("Files cd refuses unknown input, drafts, and unsupported login shells before probing", async () => {
+  for (const input of [{ inputKnown: false }, { inputLine: "echo draft" }, { exited: { code: 0 } }]) {
+    const { terminal, panel, writes, probes } = interactiveFixture();
+    Object.assign(panel, input);
+    assert.equal((await terminal.changeDirectory(cdRequest)).error?.code, "terminal-not-ready");
+    assert.deepEqual([probes, writes], [[], []]);
+  }
+  const { terminal, conn, writes, probes } = interactiveFixture();
+  conn.loginShell = "fish";
+  assert.equal((await terminal.changeDirectory(cdRequest)).error?.code, "unsupported-shell");
+  assert.deepEqual([probes, writes], [[], []]);
+});
+
+test("cd and integration recheck the target, input revision, client and OSC after probing", async () => {
+  for (const action of ["changeDirectory", "enableShellIntegration"]) {
+    for (const change of ["revision", "client", "session", "draft", "running"]) {
+      const { terminal, panel, conn, writes, probe } = interactiveFixture();
+      conn.loginShell = "bash";
+      terminal.collectExecOutput = async () => {
+        if (change === "revision") panel.inputRevision++;
+        if (change === "client") conn.client = {};
+        if (change === "session") terminal.sessions.set(panel.id, { ...panel });
+        if (change === "draft") panel.inputLine = "pending";
+        if (change === "running") panel.shellIntegration.feed("\x1b]133;C\x07");
+        return probe;
+      };
+      const result = await terminal[action](cdRequest);
+      assert.equal(result.error?.code, change === "running" ? "terminal-busy" : "terminal-changed", action + " " + change);
+      assert.deepEqual(writes, []);
+    }
+  }
+});
+
+test("Files cd blocks OSC 133 C and full-screen programs even if another shell supplies a cwd", async () => {
+  const { terminal, panel, writes } = interactiveFixture({ stdout: EXEC_CWD_MARKER + "Lwo=\n", stderr: "" });
+  panel.shellIntegration.feed("\x1b]133;").feed("C\x07");
+  assert.equal((await terminal.changeDirectory(cdRequest)).error?.code, "terminal-busy");
+  panel.shellIntegration.feed("\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;B\x07");
+  panel.shellIntegration.feed("\x1b[?10").feed("49h");
+  assert.equal((await terminal.changeDirectory(cdRequest)).error?.code, "terminal-busy");
+  assert.deepEqual(writes, []);
+  panel.shellIntegration.feed("\x1b[?1049l");
+  assert.equal((await terminal.changeDirectory(cdRequest)).ok, true);
+  assert.deepEqual(writes, [["panel", "cd -- '/opt'\r"]]);
+});
+
+test("Files cd clears commandRunning when PS1 emits OSC 133 C before prompt marker B", async () => {
+  const { terminal, panel, writes } = interactiveFixture();
+  // Exact login stream shape observed on Alibaba Cloud Linux with PS1-injected OSC 133 hooks.
+  panel.shellIntegration.feed(
+    "\x1b]133;C\x07\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;C\x07" +
+    "\x1b[?2004h\x1b]0;root@host: ~\x07root@host:~# \x1b]133;B\x07"
+  );
+  assert.equal(panel.shellIntegration.commandRunning, false);
+  assert.equal((await terminal.changeDirectory(cdRequest)).ok, true);
+  assert.deepEqual(writes, [["panel", "cd -- '/opt'\r"]]);
+});
+
+test("openSession deduplicates concurrent calls for the same conversationId", async () => {
+  let shellCalls = 0;
+  const terminal = new TerminalMethods();
+  terminal.ensureAlive = async () => true;
+  terminal.requireProfileTable = () => new Map();
+  terminal.log = () => {};
+  const conn = {
+    id: "c1",
+    sessions: new Set(),
+    client: {
+      shell(_opts, cb) {
+        shellCalls += 1;
+        const stream = { on() {}, end() {} };
+        setTimeout(() => cb(null, stream), 20);
+      }
+    }
+  };
+  terminal.connections = new Map([["c1", conn]]);
+  terminal.sessions = new Map();
+  terminal.exitedSessions = new Map();
+
+  const [first, second] = await Promise.all([
+    terminal.openSession({ connectionId: "c1", conversationId: "conv-1", cols: 80, rows: 24 }, false),
+    terminal.openSession({ connectionId: "c1", conversationId: "conv-1", cols: 80, rows: 24 }, false)
+  ]);
+  assert.equal(shellCalls, 1);
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.equal(first.value.sessionId, second.value.sessionId);
+  assert.equal(second.value.reused, true);
+  assert.equal(conn.sessions.size, 1);
+});
+
+test("Files cd fails closed on failed, incomplete or missing probe output", async () => {
+  for (const failure of [
+    { timedOut: true }, { truncated: true }, { streamError: true }, { exitCode: 125 },
+    { stdout: "Welcome\n" }, { stdout: EXEC_CWD_MARKER }, { stdout: EXEC_CWD_MARKER + "invalid\n" }
+  ]) {
+    const { terminal, probe, writes } = interactiveFixture();
+    Object.assign(probe, failure);
+    assert.equal((await terminal.changeDirectory(cdRequest)).ok, false);
+    assert.deepEqual(writes, []);
+  }
+});
+
+test("shell integration checks readiness and selects zsh in a single shared-transport probe", async () => {
+  const { terminal, probe, probes, writes } = interactiveFixture();
+  probe.stdout += "DSHSHELL:5.9:END";
+  assert.equal((await terminal.enableShellIntegration(cdRequest)).ok, true);
+  assert.deepEqual(probes.map(p => p.command), [buildCwdAwareCommand(SHELL_FAMILY_PROBE)]);
+  assert.deepEqual(writes, [["panel", SHELL_INTEGRATION_ZSH_COMMAND + "\r"]]);
+});
+
+test("BrowserTransfers archives directories to tar.gz and always cleans up the temporary archive", async () => {
+  const payload = Buffer.from("archived-folder-bytes");
+  const digest = createHash("sha256").update(payload).digest("hex");
+  const commands = [];
+  const removed = [];
+  const sftp = {
+    stat(path, cb) {
+      if (path === "/mnt") cb(null, { mode: 0o040755, size: 4096, mtime: 1 });
+      else if (path === "/dev/null") cb(null, { mode: 0o020666, size: 0, mtime: 1 });
+      else cb(Object.assign(new Error("missing"), { code: 2 }));
+    },
+    open(path, _flags, cb) { cb(null, { path }); },
+    fstat(_handle, cb) { cb(null, { mode: 0o100600, size: payload.length, mtime: 42 }); },
+    read(_handle, buffer, offset, length, position, cb) {
+      payload.copy(buffer, offset, position, position + length);
+      cb(null, length);
+    },
+    close(_handle, cb) { cb(null); }
+  };
+  let packResult = { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  const conn = { id: "c1", client: {}, closing: false };
+  const transfers = new BrowserTransfers({
+    resolveConnection: () => ({ ok: true, connection: conn }),
+    requireSftp: async () => ({ ok: true, sftp }),
+    sftpDeadline: (p) => p,
+    sftpCall: (_ch, fn) => new Promise((resolve, reject) => fn((err, res) => (err ? reject(err) : resolve(res)))),
+    collectExecOutput: async (_client, cmd) => { commands.push(cmd); return packResult; },
+    removeSftpPartial: async (_ch, path) => { removed.push(path); },
+    log: () => {}
+  });
+
+  // Happy path: download directory -> tar.gz -> chunk -> finish -> remote temp removed.
+  const opened = await transfers.request({ action: "download", connectionId: "c1", path: "/mnt" });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.value.filename, "mnt.tar.gz");
+  assert.equal(opened.value.archive, true);
+  assert.match(commands[0], /tar -czf '\/tmp\/\.agy-download-.*\.tar\.gz' -C '\/' -- 'mnt'/);
+  const chunk = await transfers.request({ action: "chunk", id: opened.value.id, offset: 0 });
+  assert.equal(chunk.ok, true);
+  assert.deepEqual(Buffer.from(chunk.value.data, "base64"), payload);
+  const finished = await transfers.request({ action: "finish", id: opened.value.id, digest });
+  assert.equal(finished.ok, true);
+  assert.equal(removed.length, 1);
+  assert.match(removed[0], /^\/tmp\/\.agy-download-.*\.tar\.gz$/);
+
+  // Missing tar returns clear error and still cleans up temporary path.
+  packResult = { exitCode: 127, stdout: "", stderr: "__AGY_NO_TAR__", timedOut: false };
+  const noTar = await transfers.request({ action: "download", connectionId: "c1", path: "/mnt" });
+  assert.equal(noTar.ok, false);
+  assert.match(noTar.error.message, /未安装 tar/);
+  assert.equal(removed.length, 2);
+
+  // Non-regular, non-directory files return localized error.
+  const special = await transfers.request({ action: "download", connectionId: "c1", path: "/dev/null" });
+  assert.equal(special.ok, false);
+  assert.match(special.error.message, /仅支持下载普通文件或文件夹/);
+});
+
+function localTransferApi(service, savePicker) {
+  return new AntigravitySshApi({
+    callServerTool({ name, arguments: args }) {
+      assert.equal(name, "ssh_ops_ui_local_transfer");
+      return handleAppOnlyTool({ name, args, service, savePicker });
+    }
+  });
+}
+
+test("pick_save passes the basename as argv, distinguishes cancellation and rejects unsafe paths", async () => {
+  const suggestedName = 'Report "April" 1.tar.gz';
+  const picker = { platform: "darwin", run: async (file, args, options) => {
+    assert.equal(file, "/usr/bin/osascript");
+    assert.deepEqual([args[0], ...args.slice(2)], ["-e", "--", suggestedName]);
+    assert.match(args[1], /on run argv[\s\S]*choose file name.*default name \(item 1 of argv\)/);
+    assert.ok(!args[1].includes(suggestedName));
+    assert.equal(options.timeout, 120000);
+    return { stdout: "/tmp/renamed file.tar.gz\n" };
+  } };
+  const api = localTransferApi(null, picker);
+  const pick = () => api.pickSavePath({ suggestedName });
+  assert.deepEqual(await pick(), { cancelled: false, path: "/tmp/renamed file.tar.gz" });
+  for (const error of [{ code: -128 }, { stderr: "execution error: (-128)" }, new Error("User canceled")]) {
+    picker.run = async () => { throw error; };
+    assert.deepEqual(await pick(), { cancelled: true });
+  }
+  picker.run = async () => { throw new Error("permission denied"); };
+  await assert.rejects(pick(), { code: "pick-save-failed" });
+  picker.run = async () => ({ stdout: "relative\n" });
+  await assert.rejects(pick(), { code: "invalid-path" });
+  for (const name of [undefined, 2, "", "  ", ".", "..", "../bad", "a\\b", "a\0b", "bad\nname"]) {
+    await assert.rejects(api.pickSavePath({ suggestedName: name }), { code: "invalid-arguments" });
+  }
+  picker.platform = "linux";
+  await assert.rejects(pick(), { code: "unsupported-platform" });
+});
+
+test("local transfers validate arguments before opening a connection", async () => {
+  const api = localTransferApi(null);
+  const valid = { connectionId: "c1", localPath: "/tmp/result", remotePath: "/remote" };
+  for (const invalid of [{ connectionId: " " }, { remotePath: null }, { localPath: "relative" }, { overwrite: "false" }]) {
+    await assert.rejects(api.localDownload({ ...valid, ...invalid }), { code: "invalid-arguments" });
+    await assert.rejects(api.localUpload({ ...valid, ...invalid }), { code: "invalid-arguments" });
+  }
+});
+
+test("local directory download streams to disk, honors overwrite and cleans both temporary files on errors", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-local-download-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const payload = Buffer.from("archive contents");
+  const packed = [], removed = [], reads = [];
+  let packResult = { exitCode: 0 }, failRead = false;
+  const sftp = {
+    stat(path, cb) {
+      cb(null, { mode: path === "/special" ? 0o020666 : path === "/file" ? 0o100644 : 0o040755 });
+    },
+    createReadStream(path) {
+      reads.push(path);
+      return Readable.from((async function* () {
+        yield payload.subarray(0, 3);
+        if (failRead) throw new Error("interrupted");
+        yield payload.subarray(3);
+      })());
+    },
+    unlink(path, cb) { removed.push(path); cb(null); }
+  };
+  const service = {
+    resolveConnection: () => ({ ok: true, connection: { client: {} } }),
+    requireSftp: async () => ({ ok: true, sftp }),
+    collectExecOutput: async (_, cmd, timeout) => {
+      assert.equal(timeout, 120000);
+      assert.match(cmd, /command -v tar.*umask 077 && tar -czf .* -C '\/var' -- 'logs'/);
+      packed.push(cmd.match(/\/tmp\/\.agy-download-[a-f0-9-]{36}\.tar\.gz/)[0]);
+      return packResult;
+    },
+    removeSftpPartial: async (channel, path) => { assert.equal(channel.sftp, sftp); removed.push(path); }
+  };
+  const api = localTransferApi(service);
+  const request = { connectionId: "c1", remotePath: "/var/logs/", localPath: dir };
+  const target = join(dir, "logs.tar.gz");
+  const result = await api.localDownload(request);
+  assert.deepEqual(result, {
+    localPath: target, remotePath: request.remotePath, bytes: payload.length,
+    sha256: createHash("sha256").update(payload).digest("hex"), archive: true
+  });
+  assert.deepEqual(readFileSync(target), payload);
+  assert.deepEqual(reads, packed);
+  assert.deepEqual(removed, packed);
+  await assert.rejects(api.localDownload(request), { code: "file-exists" });
+  await assert.rejects(api.localDownload({ ...request, remotePath: "/special" }), /仅支持下载普通文件或文件夹/);
+  assert.equal(packed.length, 1);
+
+  const localPath = join(dir, "nested", "custom.tgz");
+  const chosen = { ...request, localPath, overwrite: true };
+  assert.equal((await api.localDownload(chosen)).localPath, localPath);
+  assert.deepEqual(readFileSync(localPath), payload);
+  writeFileSync(localPath, "original");
+  failRead = true;
+  await assert.rejects(api.localDownload(chosen), /interrupted/);
+  assert.equal(readFileSync(localPath, "utf8"), "original");
+  assert.deepEqual(readdirSync(join(dir, "nested")), ["custom.tgz"]);
+  delete service.removeSftpPartial;
+  packResult = { timedOut: true };
+  await assert.rejects(api.localDownload(chosen), /打包文件夹超时/);
+  packResult = { exitCode: 127, stderr: "__AGY_NO_TAR__" };
+  await assert.rejects(api.localDownload(chosen), /未安装 tar/);
+  assert.equal(reads.length, 3);
+  assert.equal(packed.length, 5);
+  assert.deepEqual(removed, packed);
+  assert.equal(readFileSync(localPath, "utf8"), "original");
+
+  failRead = false;
+  const file = await api.localDownload({ ...request, remotePath: "/file" });
+  assert.equal(file.localPath, join(dir, "file"));
+  assert.equal(file.archive, undefined);
+  assert.equal(reads.at(-1), "/file");
+  assert.deepEqual(readdirSync(dir).sort(), ["file", "logs.tar.gz", "nested"]);
 });

@@ -208,38 +208,65 @@ export function SshFiles({ api, connectionId, serverLabel, onCd, initialPath = "
   const download = async (entry) => {
     const target = entry || selected;
     if (!target) return;
+    const downloadName = target.isDirectory ? `${target.name}.tar.gz` : target.name;
     let destination;
     if (typeof globalThis.showSaveFilePicker === "function") {
-      try { destination = await globalThis.showSaveFilePicker({ suggestedName: target.name }); }
+      try { destination = await globalThis.showSaveFilePicker({ suggestedName: downloadName }); }
       catch (err) {
         if (err.name === "AbortError") return;
         // Cross-origin MCP frames can expose the picker but deny access.
-        if (err.name !== "SecurityError") { setError(err.message); return; }
+        if (err.name !== "SecurityError") {
+          if (connectionRef.current === connectionId) setError(err.message);
+          return;
+        }
       }
     }
     if (connectionRef.current !== connectionId) return;
-    const controller = new AbortController();
-    const task = addTask({ name: target.name, kind: "download", status: "running", sent: 0, total: target.size, cancellable: true });
-    controllers.current.set(task, controller);
-    setError(null);
-    const started = Date.now();
-    try {
-      const blob = await api.sftpDownloadFile(connectionId, joinPath(cwd, target.name), destination, (sent, total) => {
-        updateTask(task, { sent, total, speed: sent * 1000 / Math.max(Date.now() - started, 1) });
-      }, controller.signal);
-      if (blob) {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = target.name;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 60000);
+    let localPath;
+    if (!destination) {
+      if (typeof api.pickSavePath !== "function" || typeof api.localDownload !== "function") {
+        setError(t("当前环境无法打开保存对话框，下载未开始"));
+        return;
       }
-      updateTask(task, { status: "done" });
+      try {
+        const picked = await api.pickSavePath({ suggestedName: downloadName });
+        if (picked?.cancelled || connectionRef.current !== connectionId || !activeBrowser.current) return;
+        if (typeof picked?.path !== "string" || !picked.path.startsWith("/") || picked.path.includes("\0")) {
+          setError(t("未获得有效的本机保存路径"));
+          return;
+        }
+        localPath = picked.path;
+      } catch (err) {
+        if (connectionRef.current === connectionId) setError(err?.message || t("无法打开本机保存对话框"));
+        return;
+      }
+    }
+
+    const remotePath = joinPath(cwd, target.name);
+    const controller = destination ? new AbortController() : null;
+    const task = addTask({
+      name: downloadName, kind: "download", status: "running", sent: 0, total: target.isDirectory ? 0 : target.size,
+      packing: Boolean(target.isDirectory), cancellable: Boolean(controller)
+    });
+    if (controller) controllers.current.set(task, controller);
+    setError(null);
+    try {
+      if (!destination) {
+        const result = await api.localDownload({ connectionId, localPath, remotePath, overwrite: true });
+        const bytes = result.bytes ?? 0;
+        updateTask(task, { status: "done", sent: bytes, total: bytes, packing: false, localPath: result.localPath });
+        return;
+      }
+      const started = Date.now();
+      await api.sftpDownloadFile(connectionId, remotePath, destination, (sent, total) => {
+        updateTask(task, { sent, total, packing: false, speed: sent * 1000 / Math.max(Date.now() - started, 1) });
+      }, controller.signal);
+      updateTask(task, { status: "done", packing: false });
     } catch (err) {
-      const cancelled = controller.signal.aborted || err.name === "AbortError";
-      updateTask(task, { status: cancelled ? "cancelled" : "failed", error: cancelled ? null : err.message });
-      if (!cancelled && connectionRef.current === connectionId) setError(err.message);
+      const cancelled = controller && (controller.signal.aborted || err?.name === "AbortError");
+      const error = cancelled ? null : (err?.message ?? String(err));
+      updateTask(task, { status: cancelled ? "cancelled" : "failed", packing: false, error });
+      if (!cancelled && connectionRef.current === connectionId) setError(error);
     } finally { controllers.current.delete(task); }
   };
 
@@ -713,7 +740,7 @@ export function SshFiles({ api, connectionId, serverLabel, onCd, initialPath = "
         </div>
       )}
 
-      {error && <div style={filesStyles.error}>{error}</div>}
+      {error && <div role="alert" style={filesStyles.error}>{error}</div>}
       {searchOpen && <div style={filesStyles.scpCard}>
         <div style={filesStyles.inlineForm}>
           <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} onKeyDown={(e) => e.key === "Enter" && runSearch()} placeholder={t("搜索当前目录下的文件名")} style={filesStyles.input} />

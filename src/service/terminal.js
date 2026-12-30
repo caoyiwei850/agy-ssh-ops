@@ -7,7 +7,7 @@
 import { createTerminalOutput, streamChunks } from "../terminal-output.js";
 import { randomUUID } from "node:crypto";
 import { noConnectionGuidance } from "../agent-connect.js";
-import { buildCwdAwareCommand, extractExecCwd, posixLoginShell } from "../exec-cwd.js";
+import { buildCwdAwareCommand, EXEC_CWD_MARKER, extractExecCwd, posixLoginShell } from "../exec-cwd.js";
 import { redactForModel } from "../redact.js";
 import { fail } from "../envelope.js";
 import { SHELL_FAMILY_PROBE, ShellIntegrationTracker, parseShellFamilyProbe, shellIntegrationCommand } from "../shell-integration.js";
@@ -21,6 +21,41 @@ import {
   tailCapped,
   promptFromTerminalData
 } from "./shared.js";
+
+/** Keep the last readiness check and PTY write together, with no intervening await. */
+async function writeInteractiveLine(service, sessionId, { probeCommand, unsupportedMessage, makeLine }) {
+  const notReady = service.checkInteractiveReady(sessionId);
+  if (notReady) return { ok: false, error: notReady };
+  const session = service.sessions.get(sessionId);
+  const conn = service.connections.get(session.connectionId);
+  const { client } = conn;
+  const { stream, inputRevision = 0 } = session;
+  if (!posixLoginShell(await service.resolveLoginShell(conn))) {
+    return { ok: false, error: fail("unsupported-shell", unsupportedMessage) };
+  }
+  const probe = await service.collectExecOutput(client, buildCwdAwareCommand(probeCommand), 5000);
+  const changed = service.checkInteractiveReady(sessionId);
+  if (changed?.code === "terminal-busy") return { ok: false, error: changed };
+  if (changed || service.sessions.get(sessionId) !== session || service.connections.get(session.connectionId) !== conn
+      || stream !== session.stream || client !== conn.client || inputRevision !== (session.inputRevision ?? 0)) {
+    return { ok: false, error: fail("terminal-changed", t("终端状态已变化，请重试")) };
+  }
+  // The resolver sees the entire SSH transport. Status 2 (multiple shells)
+  // and 1 (no /proc match) both produce an empty cwd. Only status 3 reports
+  // a busy shell, and the trailing command can still exit successfully.
+  if (probe.stderr?.includes("interactive shell is busy or non-interactive")) {
+    return { ok: false, error: fail("terminal-busy", t("交互 shell 忙碌或处于非交互状态，请结束前台程序后重试")) };
+  }
+  // Login banners may precede the marker. Accept a complete empty marker
+  // as well as an encoded directory, but never a partial or malformed reply.
+  const stdout = probe.stdout ?? "";
+  const marker = stdout.slice(stdout.lastIndexOf(EXEC_CWD_MARKER));
+  if (probe.exitCode !== 0 || probe.timedOut || probe.streamError || probe.truncated
+      || (!marker.startsWith(EXEC_CWD_MARKER + "\n") && extractExecCwd(marker).cwd === null)) {
+    return { ok: false, error: fail("terminal-probe-failed", t("无法确认终端状态，请重试或在终端手动操作")) };
+  }
+  return service.write({ sessionId, data: encodeData(makeLine(probe.stdout) + "\r") });
+}
 
 export class TerminalMethods {
   async openSession(request, activate = true) {
@@ -36,19 +71,25 @@ export class TerminalMethods {
     if (ownerConversationId !== null) {
       for (const existingId of conn.sessions) {
         const existing = this.sessions.get(existingId);
-        if (existing && existing.exited === null && existing.stream !== null && existing.ownerConversationId === ownerConversationId) {
-          return {
-            ok: true,
-            value: {
-              sessionId: existing.id,
-              connectionId: request.connectionId,
-              cols: existing.cols,
-              rows: existing.rows,
-              alive: true,
-              conversationId: ownerConversationId,
-              reused: true
-            }
-          };
+        if (existing && existing.exited === null && existing.ownerConversationId === ownerConversationId) {
+          if (existing.stream === null && existing.ready) {
+            const ok = await existing.ready;
+            if (!ok || existing.exited !== null || existing.stream === null) continue;
+          }
+          if (existing.stream !== null) {
+            return {
+              ok: true,
+              value: {
+                sessionId: existing.id,
+                connectionId: request.connectionId,
+                cols: existing.cols,
+                rows: existing.rows,
+                alive: true,
+                conversationId: ownerConversationId,
+                reused: true
+              }
+            };
+          }
         }
       }
       if (request.adoptSessionId && conn.sessions.has(request.adoptSessionId)) {
@@ -86,6 +127,8 @@ export class TerminalMethods {
         loginCommand = this.requireProfileTable().get(conn.profileId)?.loginCommand ?? null;
       } catch {}
     }
+    let resolveReady;
+    const ready = new Promise((resolve) => { resolveReady = resolve; });
     const session = {
       id: sessionId,
       connectionId: request.connectionId,
@@ -113,6 +156,7 @@ export class TerminalMethods {
       shellIntegration: new ShellIntegrationTracker(),
       exited: null,
       stream: null,
+      ready,
       // The PTY receives keystrokes one at a time. Track the current command
       // locally, then allow or cancel it only when Enter is pressed.
       inputLine: "",
@@ -134,6 +178,8 @@ export class TerminalMethods {
         else conn.client.shell({ term: "xterm-256color", cols, rows }, opened);
       });
       session.stream = stream;
+      session.ready = null;
+      resolveReady(true);
       stream.on("data", (chunk) => {
         this.appendSessionOutput(session, chunk.toString("utf8"));
       });
@@ -165,6 +211,8 @@ export class TerminalMethods {
         };
       }
     } catch (error) {
+      session.ready = null;
+      resolveReady(false);
       this.sessions.delete(sessionId);
       conn.sessions.delete(sessionId);
       return { ok: false, error: fail("shell-failed", `could not open shell on connection "${request.connectionId}"${loginCommand ? ` (login command: ${loginCommand})` : ""}: ${error.message}`) };
@@ -207,33 +255,42 @@ export class TerminalMethods {
     return { ok: true, value: { written: text.length } };
   }
 
-  /** Explicit UI action: refuse drafts, foreground jobs, and ambiguous PTYs. */
+  /**
+   * Verify that the target session itself is alive, has a known input state,
+   * and has no unsubmitted draft. Other PTYs on the shared connection (agent
+   * shells, other conversations, or unowned tabs) are separate channels and
+   * must not block actions targeting an explicit sessionId.
+   */
+  checkInteractiveReady(sessionId) {
+    const session = this.sessions.get(sessionId);
+    const conn = session && this.connections.get(session.connectionId);
+    if (!session || !conn || conn.dead || conn.closing || session.exited !== null || !session.stream) {
+      return { code: "terminal-not-ready", message: t("当前终端已退出或连接已断开，请重新打开终端后再试") };
+    }
+    if (session.inputKnown !== true) {
+      return { code: "terminal-not-ready", message: t("终端输入状态待确认（如刚使用过方向键、补全或控制序列），请先按一次回车或 Ctrl+C 后再试") };
+    }
+    if (session.inputLine !== "") {
+      return { code: "terminal-not-ready", message: t("终端存在未提交的输入草稿，请清空后再试") };
+    }
+    if (session.shellIntegration?.commandRunning || session.shellIntegration?.alternateScreen) {
+      return { code: "terminal-busy", message: t("当前终端正在运行前台程序，请结束后重试") };
+    }
+    return null;
+  }
+
+  /** Explicit UI action on the selected PTY, independent of other sessions' directories. */
   async changeDirectory(request) {
     if (typeof request.path !== "string" || !request.path.startsWith("/") || /[\x00-\x1f\x7f]/.test(request.path)) {
       return { ok: false, error: fail("bad-path", t("目录必须是绝对路径，且不能包含控制字符")) };
     }
-    const session = this.sessions.get(request.sessionId);
-    const conn = session && this.connections.get(session.connectionId);
-    const ready = () => session && conn && this.sessions.get(request.sessionId) === session
-      && !conn.dead && !conn.closing && session.exited === null && session.stream
-      && session.inputKnown === true && session.inputLine === ""
-      && conn.sessions.size === 1;
-    if (!ready()) return { ok: false, error: fail("terminal-not-ready", t("请先结束前台程序、清空未提交输入，并仅保留一个交互终端")) };
-    const revision = session.inputRevision ?? 0;
-    const client = conn.client;
     try {
-      if (!posixLoginShell(await this.resolveLoginShell(conn))) {
-        return { ok: false, error: fail("unsupported-shell", t("无法确认此 shell 的空闲状态，请在终端手动切换目录")) };
-      }
-      const probe = await this.collectExecOutput(client, buildCwdAwareCommand(":"), 5000);
-      if (probe.exitCode !== 0 || extractExecCwd(probe.stdout).cwd === null) {
-        return { ok: false, error: fail("terminal-busy", t("未确认空闲交互 shell，请结束前台程序后重试或手动 cd")) };
-      }
-      if (!ready() || client !== conn.client || revision !== (session.inputRevision ?? 0)) {
-        return { ok: false, error: fail("terminal-changed", t("终端输入已变化，请检查后重试")) };
-      }
       const quoted = "'" + request.path.replace(/'/g, "'\\''") + "'";
-      return this.write({ sessionId: session.id, data: encodeData(`cd -- ${quoted}\r`) });
+      return await writeInteractiveLine(this, request.sessionId, {
+        probeCommand: ":",
+        unsupportedMessage: t("无法确认此 shell 的空闲状态，请在终端手动切换目录"),
+        makeLine: () => `cd -- ${quoted}`
+      });
     } catch (error) {
       return { ok: false, error: fail("cd-failed", error.message) };
     }
@@ -242,10 +299,8 @@ export class TerminalMethods {
   /**
    * Install the OSC 133 markers in the session's shell (bash/zsh): the prompt
    * and each command's end are announced with an exit code and a cwd report,
-   * which is what readTerminalContext surfaces as `shell`. Gated exactly like
-   * changeDirectory — the shell must be an idle, known, single interactive
-   * prompt, because the snippet edits PROMPT_COMMAND/PS1 for the login
-   * session and nothing here can undo a partial write.
+   * which is what readTerminalContext surfaces as `shell`. Ask for the shell
+   * family in the same probe so the final input check covers both operations.
    */
   async enableShellIntegration(request) {
     const session = this.sessions.get(request.sessionId);
@@ -253,31 +308,12 @@ export class TerminalMethods {
       const selected = this.resolveConnection(session.connectionId);
       if (!selected.ok) return selected;
     }
-    const conn = session && this.connections.get(session.connectionId);
-    const ready = () => session && conn && this.sessions.get(request.sessionId) === session
-      && !conn.dead && !conn.closing && session.exited === null && session.stream
-      && session.inputKnown === true && session.inputLine === ""
-      && conn.sessions.size === 1;
-    if (!ready()) return { ok: false, error: fail("terminal-not-ready", t("请先结束前台程序、清空未提交输入，并仅保留一个交互终端")) };
     try {
-      if (!posixLoginShell(await this.resolveLoginShell(conn))) {
-        return { ok: false, error: fail("unsupported-shell", t("无法确认此 shell 的空闲状态，请在终端手动启用")) };
-      }
-      const client = conn.client;
-      const probe = await this.collectExecOutput(client, buildCwdAwareCommand(":"), 5000);
-      if (probe.exitCode !== 0) {
-        return { ok: false, error: fail("terminal-busy", t("未确认空闲交互 shell，请结束前台程序后重试")) };
-      }
-      if (!ready() || client !== conn.client) {
-        return { ok: false, error: fail("terminal-changed", t("终端状态已变化，请重试")) };
-      }
-      // Which flavour of snippet fits is the shell's own answer: a single line
-      // is parsed whole, so handing zsh syntax to sh (or the reverse) would
-      // abort it silently on a pipe.
-      const family = await this.collectExecOutput(client, buildCwdAwareCommand(SHELL_FAMILY_PROBE), 5000)
-        .then((result) => (result.exitCode === 0 ? parseShellFamilyProbe(result.stdout) : ""))
-        .catch(() => "");
-      const written = await this.write({ sessionId: session.id, data: encodeData(`${shellIntegrationCommand(family)}\r`) });
+      const written = await writeInteractiveLine(this, request.sessionId, {
+        probeCommand: SHELL_FAMILY_PROBE,
+        unsupportedMessage: t("无法确认此 shell 的空闲状态，请在终端手动启用"),
+        makeLine: stdout => shellIntegrationCommand(parseShellFamilyProbe(stdout))
+      });
       if (!written.ok) return written;
       return { ok: true, value: { sessionId: session.id, enabled: true } };
     } catch (error) {
@@ -508,7 +544,6 @@ export class TerminalMethods {
         store.append(session.id, text);
       }
     } catch { /* keep the session alive */ }
-    try { session.shellIntegration?.feed(text); } catch { /* tracking is decoration */ }
     // Legacy poll readers retain their independent destructive buffer.
     session.buffer = tailCapped((session.buffer ?? "") + text, this.config.maxBufferBytes);
     if (capture) {
@@ -524,6 +559,8 @@ export class TerminalMethods {
       session.capturePendingBuffer = tailCapped(pending + text, this.config.maxCaptureBytes);
     }
     if (observePrompt) {
+      // Mirrored ssh_exec output is not a state change on this PTY.
+      try { session.shellIntegration?.feed(text); } catch { /* ignore malformed markers */ }
       const prompt = promptFromTerminalData(text);
       if (prompt !== null) session.lastPrompt = prompt;
     }

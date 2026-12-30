@@ -6,14 +6,18 @@ import {currentPin} from './current-conversation.js';
  * (aux_pane & global views). They carry UI RPCs, secret writes, persistent UI
  * preferences, operator approval decisions, and local-disk SFTP transfers.
  */
-import { createHash, randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
+import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, existsSync, readFileSync } from "node:fs";
-import { mkdir, rename, stat, unlink } from "node:fs/promises";
+import { link, mkdir, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { browserTransferSchema } from "../service/browser-transfers.js";
+import { browserTransferSchema, downloadArchive } from "../service/browser-transfers.js";
 import { DESCRIPTORS } from "../descriptors.js";
 import { credentialRef } from "../host/credentials-store.js";
-import { fail } from "../envelope.js";
+import { fail, failResult } from "../envelope.js";
+import { t } from "../i18n/core.js";
 
 const APP_ONLY_META = { ui: { visibility: ["app"] } };
 
@@ -86,13 +90,14 @@ export const APP_ONLY_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["upload", "download"] },
+        action: { type: "string", enum: ["upload", "download", "pick_save"] },
+        suggestedName: { type: "string" },
         connectionId: { type: "string" },
         localPath: { type: "string" },
         remotePath: { type: "string" },
         overwrite: { type: "boolean" }
       },
-      required: ["action", "connectionId", "localPath", "remotePath"]
+      required: ["action"]
     },
     _meta: APP_ONLY_META
   },
@@ -114,72 +119,102 @@ function wrapAppEnvelope(envelope) {
   };
 }
 
-async function handleLocalDownload(service, { connectionId, localPath, remotePath, overwrite = false }) {
-  if (!isAbsolute(localPath)) {
-    return { ok: false, error: fail("invalid-path", "localPath must be an absolute path on the host machine") };
+const saveScript = `on run argv
+  set chosen to choose file name with prompt "SSH Ops · 保存下载文件 / Save download" default name (item 1 of argv)
+  return POSIX path of chosen
+end run`;
+
+async function pickSavePath(suggestedName, { platform = process.platform, run = promisify(execFile) } = {}) {
+  if (typeof suggestedName !== "string" || !suggestedName.trim() || [".", ".."].includes(suggestedName)
+      || /[\\/:\x00-\x1f\x7f]/.test(suggestedName)) {
+    return failResult("invalid-arguments", t("下载文件名无效"));
   }
-  let targetPath = resolve(localPath);
+  if (platform !== "darwin") return failResult("unsupported-platform", t("当前平台不支持打开本机保存对话框"));
   try {
-    const info = await stat(targetPath);
-    if (info.isDirectory()) {
-      targetPath = resolve(targetPath, basename(remotePath) || "download");
-    } else if (!overwrite) {
-      return { ok: false, error: fail("file-exists", `Local file already exists: ${targetPath}`) };
-    }
+    const { stdout } = await run("/usr/bin/osascript", ["-e", saveScript, "--", suggestedName], { timeout: 120000 });
+    const path = stdout.replace(/\r?\n$/, "");
+    if (!isAbsolute(path) || path.includes("\0")) return failResult("invalid-path", t("未获得有效的本机保存路径"));
+    return { ok: true, value: { cancelled: false, path } };
   } catch (err) {
-    if (err?.code !== "ENOENT") {
-      return { ok: false, error: fail("local-stat-failed", err.message) };
+    if (String(err.code) === "-128" || /-128\b|User cancel(?:l)?ed/i.test(err.stderr || err.message)) {
+      return { ok: true, value: { cancelled: true } };
     }
-    await mkdir(dirname(targetPath), { recursive: true });
-  }
-
-  const selected = service.resolveConnection(connectionId);
-  if (!selected.ok) return selected;
-  const sftpRes = await service.requireSftp(selected.connection);
-  if (!sftpRes.ok) return sftpRes;
-  const sftp = sftpRes.sftp;
-
-  const tmpPath = `${targetPath}.${process.pid}.${randomBytes(4).toString("hex")}.part`;
-  const hash = createHash("sha256");
-  let bytes = 0;
-
-  try {
-    await new Promise((resolveDone, rejectDone) => {
-      const readStream = sftp.createReadStream(remotePath);
-      const writeStream = createWriteStream(tmpPath);
-      let settled = false;
-      const done = (err) => {
-        if (settled) return;
-        settled = true;
-        if (err) rejectDone(err);
-        else resolveDone();
-      };
-      readStream.on("data", (chunk) => {
-        bytes += chunk.length;
-        hash.update(chunk);
-      });
-      readStream.on("error", done);
-      writeStream.on("error", done);
-      writeStream.on("finish", () => done());
-      readStream.pipe(writeStream);
-    });
-    await rename(tmpPath, targetPath);
-    return {
-      ok: true,
-      value: {
-        localPath: targetPath,
-        remotePath,
-        bytes,
-        sha256: hash.digest("hex")
-      }
-    };
-  } catch (error) {
-    try { await unlink(tmpPath); } catch {}
-    return { ok: false, error: fail("download-failed", error?.message ?? String(error)) };
+    return failResult("pick-save-failed", t("无法打开本机保存对话框") + (err.stderr ? " · " + err.stderr.trim() : ""));
   }
 }
 
-export async function handleAppOnlyTool({ name, args = {}, service, approvalGate, onToolsChanged }) {
+async function localStat(path) {
+  try { return await stat(path); }
+  catch (err) { if (err.code !== "ENOENT") throw err; }
+}
+
+async function handleLocalDownload(service, { connectionId, localPath, remotePath, overwrite = false }) {
+  const selected = service.resolveConnection(connectionId);
+  if (!selected.ok) return selected;
+  if (selected.connection.closing) return failResult("connection-lost", "Connection is closing");
+  const channel = await service.requireSftp(selected.connection);
+  if (!channel.ok) return channel;
+  const { sftp } = channel;
+  let tmpPath, archivePath;
+  try {
+    let archive;
+    if (typeof sftp.stat === "function") {
+      const pending = promisify(sftp.stat).call(sftp, remotePath);
+      const attrs = await (service.sftpDeadline ? service.sftpDeadline(pending) : pending);
+      archive = downloadArchive(remotePath, attrs.mode);
+    }
+
+    let targetPath = resolve(localPath);
+    let existing = await localStat(targetPath);
+    if (existing?.isDirectory()) {
+      const name = archive?.filename ?? basename(remotePath);
+      if (!name || name === "." || name === "..") return failResult("invalid-arguments", t("下载文件名无效"));
+      targetPath = join(targetPath, name);
+      existing = await localStat(targetPath);
+    }
+    if (existing && (!overwrite || !existing.isFile())) {
+      return failResult("file-exists", `Local file already exists: ${targetPath}`);
+    }
+    await mkdir(dirname(targetPath), { recursive: true });
+    if (archive) {
+      archivePath = archive.path;
+      await archive.pack(service, selected.connection);
+    }
+
+    const hash = createHash("sha256");
+    let bytes = 0;
+    const source = sftp.createReadStream(archivePath ?? remotePath);
+    tmpPath = join(dirname(targetPath), `.agy-download-${randomUUID()}.part`);
+    source.on("data", chunk => {
+      bytes += chunk.length;
+      hash.update(chunk);
+    });
+    await pipeline(source, createWriteStream(tmpPath, { flags: "wx", mode: 0o600 }));
+    if (overwrite) {
+      await rename(tmpPath, targetPath);
+      tmpPath = null;
+    } else {
+      // Publish exclusively if another file appeared during the transfer.
+      await link(tmpPath, targetPath);
+    }
+    return {
+      ok: true,
+      value: { localPath: targetPath, remotePath, bytes, sha256: hash.digest("hex"), ...(archive ? { archive: true } : {}) }
+    };
+  } catch (error) {
+    return failResult(error.code === "EEXIST" ? "file-exists" : "download-failed", error?.message ?? String(error));
+  } finally {
+    if (tmpPath) await unlink(tmpPath).catch(() => service.log?.("Could not remove local download temporary file " + tmpPath));
+    if (archivePath) {
+      try {
+        if (service.removeSftpPartial) await service.removeSftpPartial(channel, archivePath);
+        else await promisify(sftp.unlink).call(sftp, archivePath);
+      } catch { service.log?.("Could not remove SFTP download temporary file " + archivePath); }
+    }
+  }
+}
+
+export async function handleAppOnlyTool({ name, args = {}, service, approvalGate, onToolsChanged, savePicker }) {
   if (name === "ssh_ops_ui_rpc") {
     const method = args.method;
     if (method === "currentConversation" || method === "toggleCurrentPin") {
@@ -257,6 +292,14 @@ export async function handleAppOnlyTool({ name, args = {}, service, approvalGate
   }
 
   if (name === "ssh_ops_ui_local_transfer") {
+    if (args?.action === "pick_save") {
+      return wrapAppEnvelope(await pickSavePath(args.suggestedName, savePicker));
+    }
+    if (!["upload", "download"].includes(args?.action)
+        || [args.connectionId, args.localPath, args.remotePath].some(v => typeof v !== "string" || !v.trim() || v.includes("\0"))
+        || !isAbsolute(args.localPath) || (args.overwrite !== undefined && typeof args.overwrite !== "boolean")) {
+      return wrapAppEnvelope(failResult("invalid-arguments", "Expected upload/download, connectionId, absolute localPath, remotePath and optional boolean overwrite"));
+    }
     if (args.action === "upload") {
       const res = await service.sftpUploadLocalFile({
         connectionId: args.connectionId,
@@ -266,11 +309,7 @@ export async function handleAppOnlyTool({ name, args = {}, service, approvalGate
       });
       return wrapAppEnvelope(res);
     }
-    if (args.action === "download") {
-      const res = await handleLocalDownload(service, args);
-      return wrapAppEnvelope(res);
-    }
-    return wrapAppEnvelope({ ok: false, error: fail("invalid-action", `Unsupported transfer action "${args.action}"`) });
+    return wrapAppEnvelope(await handleLocalDownload(service, args));
   }
 
   if (name === "ssh_ops_ui_conversations") {

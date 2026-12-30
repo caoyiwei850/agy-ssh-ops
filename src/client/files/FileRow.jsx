@@ -29,7 +29,7 @@ export function FileRow({
         if (entry.isDirectory) onOpen();
         else onDownload();
       }}
-      title={entry.isDirectory ? t(`${entry.name}（双击打开）`) : t(`${entry.name}  (${entry.size} bytes，双击下载)`)}
+      title={entry.isDirectory ? t(`${entry.name}（双击打开，点“下载”打包为 .tar.gz）`) : t(`${entry.name}  (${entry.size} bytes，双击下载)`)}
     >
       <span style={filesStyles.icon}>
         {entry.isDirectory
@@ -60,7 +60,12 @@ export function FileRow({
           {!entry.isDirectory && /\.dsh-backup-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(entry.name) && (
             <button onClick={onRestoreBackup} disabled={busy} style={filesStyles.btnTiny}>{t("恢复备份")}</button>
           )}
-          <button onClick={onDownload} disabled={busy} style={filesStyles.btnTiny}>{t("下载")}</button>
+          <button
+            onClick={onDownload}
+            disabled={busy}
+            style={filesStyles.btnTiny}
+            title={entry.isDirectory ? t("打包为 .tar.gz 并下载") : undefined}
+          >{t("下载")}</button>
           <button onClick={onStartRename} style={filesStyles.btnTiny}>{t("改名")}</button>
           <button onClick={onDelete} disabled={busy} style={filesStyles.btnDanger}>{t("删除")}</button>
         </span>

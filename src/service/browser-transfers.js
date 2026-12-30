@@ -1,8 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
+import { posix } from "node:path";
 import { z } from "zod";
 import { failResult } from "../envelope.js";
+import { t } from "../i18n/core.js";
 
 const CHUNK = 256 * 1024;
+const ARCHIVE_TIMEOUT_MS = 120000;
+const shQuote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
 const position = z.number().int().nonnegative().safe();
 const id = z.string().uuid();
 const target = { connectionId: z.string().min(1), path: z.string().min(1).refine(p => !p.includes("\0")) };
@@ -13,6 +17,43 @@ export const browserTransferSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("finish"), id, digest: z.string().regex(/^[a-f0-9]{64}$/) }),
   z.object({ action: z.literal("cancel"), id })
 ]);
+
+// Register the temporary path for cleanup before calling pack(), even if tar fails.
+export function downloadArchive(remotePath, mode, id = randomUUID()) {
+  const type = mode & 0o170000;
+  if (type === 0o100000) return null;
+  if (type !== 0o040000) throw new Error(t("仅支持下载普通文件或文件夹"));
+  if (!remotePath.startsWith("/")) throw new Error(t("文件夹下载仅支持绝对路径"));
+
+  const cleanPath = remotePath.replace(/\/+$/, "") || "/";
+  const base = cleanPath === "/" ? "root" : posix.basename(cleanPath);
+  const parent = posix.dirname(cleanPath);
+  const archivePath = `/tmp/.agy-download-${id}.tar.gz`;
+  return {
+    path: archivePath,
+    filename: `${base}.tar.gz`,
+    async pack(service, connection) {
+      if (!connection.client || typeof service.collectExecOutput !== "function") {
+        throw new Error(t("当前连接不支持远端打包下载文件夹"));
+      }
+      const tarArgs = cleanPath === "/"
+        ? `--exclude='/proc' --exclude='/sys' --exclude='/dev' --exclude='/run' --exclude=${shQuote(archivePath)} --one-file-system -C / .`
+        : `-C ${shQuote(parent)} -- ${shQuote(base)}`;
+      const cmd = `command -v tar >/dev/null 2>&1 || { echo "__AGY_NO_TAR__" >&2; exit 127; }; umask 077 && tar -czf ${shQuote(archivePath)} ${tarArgs}`;
+      const packed = await service.collectExecOutput(connection.client, cmd, ARCHIVE_TIMEOUT_MS);
+      if (packed.timedOut) {
+        throw new Error(t("打包文件夹超时（超过 120 秒），请尝试下载更小的子目录"));
+      }
+      if (packed.exitCode !== 0) {
+        if (packed.stderr.includes("__AGY_NO_TAR__")) {
+          throw new Error(t("远端服务器未安装 tar，暂不支持打包下载文件夹"));
+        }
+        const detail = packed.stderr.trim().slice(0, 240);
+        throw new Error(detail ? t(`打包文件夹失败：${detail}`) : t(`打包文件夹失败（退出码 ${packed.exitCode ?? "unknown"}）`));
+      }
+    }
+  };
+}
 
 // One open handle per transfer, bound to the original transport. Only the
 // previous chunk is retained to replay a lost RPC response without double I/O.
@@ -67,12 +108,20 @@ export class BrowserTransfers {
         item.handle = await item.io("open", partial, "wx", 0o600);
         item.partial = partial;
       } else {
-        item.handle = await item.io("open", item.path, "r");
+        const archive = typeof sftp.stat === "function"
+          ? downloadArchive(item.path, (await item.io("stat", item.path)).mode, item.id)
+          : null;
+        if (archive) {
+          item.partial = archive.path;
+          await archive.pack(this.service, item.connection);
+        }
+        item.handle = await item.io("open", archive?.path ?? item.path, "r");
         const stat = await item.io("fstat", item.handle);
         if (!Number.isSafeInteger(stat.size) || stat.size < 0 || (stat.mode & 0o170000) !== 0o100000)
-          throw new Error("Download requires a regular file with a known size");
+          throw new Error(t("仅支持下载普通文件或文件夹"));
         item.size = stat.size;
         item.mtime = stat.mtime;
+        return { id: item.id, size: item.size, chunkSize: CHUNK, ...(archive ? { filename: archive.filename, archive: true } : {}) };
       }
       return { id: item.id, size: item.size, chunkSize: CHUNK };
     }
