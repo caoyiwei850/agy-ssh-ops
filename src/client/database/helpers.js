@@ -52,6 +52,28 @@ export function csvField(value) {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+// A sandboxed iframe can silently ignore <a download>. Keep a copyable
+// version available there, as well as when Blob URLs are unavailable.
+function downloadText(fileName, text, type) {
+  const link = document.createElement("a");
+  if (!("download" in link) || typeof URL.createObjectURL !== "function") return text;
+  try {
+    const url = URL.createObjectURL(new Blob([text], { type }));
+    try {
+      link.href = url;
+      link.download = fileName;
+      document.body.append(link);
+      link.click();
+    } finally {
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL?.(url), 1000);
+    }
+    return window.self === window.top ? null : text;
+  } catch {
+    return text;
+  }
+}
+
 /** Client-side JSON download of the current result set. */
 export function downloadJson(fileName, columns, rows) {
   const projected = (rows ?? []).map((row) => {
@@ -59,13 +81,7 @@ export function downloadJson(fileName, columns, rows) {
     for (const column of columns ?? []) item[column] = row?.[column] ?? null;
     return item;
   });
-  const blob = new Blob([JSON.stringify(projected, null, 2)], { type: "application/json;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  a.click();
-  URL.revokeObjectURL(url);
+  return downloadText(fileName, JSON.stringify(projected, null, 2), "application/json;charset=utf-8");
 }
 
 export function downloadCsv(fileName, columns, rows) {
@@ -73,19 +89,13 @@ export function downloadCsv(fileName, columns, rows) {
   const lines = [columns.map(csvField).join(",")];
   for (const row of rows ?? []) lines.push(columns.map((c) => csvField(row?.[c])).join(","));
   // \uFEFF BOM so Excel opens UTF-8 Chinese content correctly.
-  const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  a.click();
-  URL.revokeObjectURL(url);
+  return downloadText(fileName, "\uFEFF" + lines.join("\r\n"), "text/csv;charset=utf-8");
 }
 
-export function formatStructure(s) {
+export function formatStructure(s, type) {
   const lines = [t(`${s.table} — ${s.columns?.length ?? 0} 列`)];
   for (const c of s.columns ?? []) {
-    lines.push(`  ${c.name}  ${c.type}${c.nullable ? "" : " NOT NULL"}${c.default != null ? ` DEFAULT ${c.default}` : ""}`);
+    lines.push(`  ${c.name}  ${c.type}${c.nullable ? "" : " NOT NULL"}${c.default != null ? ` DEFAULT ${c.default}` : ""}${c.key ? " · " + c.key : ""}${c.comment ? " — " + c.comment : ""}`);
   }
   if (s.indexes?.length) {
     lines.push("indexes:");
@@ -105,5 +115,12 @@ export function formatStructure(s) {
     if (bits.length) lines.push(`stats: ${bits.join(", ")}`);
   }
   if (s.ddl) lines.push("", s.ddl);
+  else if (["postgresql", "opengauss"].includes(type) && s.columns?.length) {
+    const quote = name => '"' + name.replaceAll('"', '""') + '"';
+    const columns = s.columns.map(c => "  " + quote(c.name) + " " + c.type +
+      (c.default != null ? " DEFAULT " + c.default : "") + (c.nullable ? "" : " NOT NULL"));
+    lines.push("", "-- " + t("字段定义草稿，不含完整约束"),
+      "CREATE TABLE " + s.table.split(".").map(quote).join(".") + " (\n" + columns.join(",\n") + "\n);");
+  }
   return lines.join("\n");
 }

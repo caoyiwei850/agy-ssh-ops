@@ -82,6 +82,8 @@ export const MAX_FILE_READ_BYTES = 4 * 1024 * 1024;
 export const MAX_EXIT_TOMBSTONES = 64;
 export const DEFAULT_DB_ROWS = 200;
 export const HARD_MAX_DB_ROWS = 5000;
+export const DB_AUDIT_DEFAULT_DAYS = 30;
+export const DB_AUDIT_MAX_ENTRIES = 1000;
 export function parseDbRows(raw = process.env.DSH_SSH_OPS_MAX_DB_ROWS) {
   if (raw === undefined) return DEFAULT_DB_ROWS;
   if (!/^[1-9][0-9]*$/.test(raw)) throw new Error("DSH_SSH_OPS_MAX_DB_ROWS must be a positive integer <= 5000");

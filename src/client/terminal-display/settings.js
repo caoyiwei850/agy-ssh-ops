@@ -4,7 +4,7 @@ import { normalizeScheme, getScheme, defaultScheme, parseSchemeBackup } from "./
 
 const KEY = "dsh-ssh-ops.terminal-display.v1";
 const LEGACY_KEY = "dsh-ssh-ops.private-output-highlight.enabled";
-const DEFAULTS = Object.freeze({ highlightEnabled: false, theme: "system" });
+const DEFAULTS = Object.freeze({ highlightEnabled: true, theme: "system" });
 function parse(value) {
   try {
     const data = JSON.parse(value);
@@ -39,6 +39,14 @@ function parse(value) {
   return DEFAULTS;
 }
 
+function defaultSnapshot(storage) {
+  try {
+    return Object.freeze({ ...DEFAULTS, highlightEnabled: storage?.getItem?.(LEGACY_KEY) !== "false" });
+  } catch {
+    return DEFAULTS;
+  }
+}
+
 // One origin-wide snapshot for every connection and pane. Storage events
 // propagate changes from other DSH windows; same-window changes notify directly.
 /** @param {{ storage?: Storage, eventTarget?: EventTarget }} [options] */
@@ -59,9 +67,7 @@ export function createDisplaySettings({ storage, eventTarget = globalThis } = {}
   try {
     const { active, saved } = readStored();
     lastStoredValue = saved;
-    snapshot = saved === null || saved === undefined
-      ? Object.freeze({ ...DEFAULTS, highlightEnabled: active?.getItem?.(LEGACY_KEY) === "true" })
-      : parse(saved);
+    snapshot = saved === null || saved === undefined ? defaultSnapshot(active) : parse(saved);
   } catch {}
   const listeners = new Set();
   const apply = (next) => {
@@ -76,9 +82,7 @@ export function createDisplaySettings({ storage, eventTarget = globalThis } = {}
       // actual change on disk should replace the local snapshot.
       if (saved !== lastStoredValue) {
         lastStoredValue = saved;
-        apply(saved === null || saved === undefined
-          ? Object.freeze({ ...DEFAULTS, highlightEnabled: active?.getItem?.(LEGACY_KEY) === "true" })
-          : parse(saved));
+        apply(saved === null || saved === undefined ? defaultSnapshot(active) : parse(saved));
       }
     } catch {}
   };

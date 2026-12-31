@@ -95,19 +95,27 @@ test("Phase 3.2: AntigravitySshApi, CredentialsShim, and ServerBackedStorage rou
     const storage3 = await installServerBackedStorage(api);
     assert.equal(storage3.getItem("dsh-ssh-ops:font-size"), null);
 
-    // Terminal display settings (semantic highlight) & zoom must survive
-    // reloads even though settings.js was imported before storage hydration.
-    assert.equal(getDisplaySettings().highlightEnabled, false);
-    setDisplaySettings({ highlightEnabled: true });
+    // Persist the opposite of the initial setting so a fresh default cannot
+    // accidentally satisfy the reload check. DB preferences share this shim.
+    const initialHighlight = getDisplaySettings().highlightEnabled;
+    assert.equal(typeof initialHighlight, "boolean");
+    setDisplaySettings({ highlightEnabled: !initialHighlight });
+    const dbKey = "dsh-ssh-ops:db-history:sqlite::0::memory::";
+    const history = [{ sql: "SELECT ?", masked: true, ok: true, at: 42 }];
+    const favorites = [{ group: "checks", name: "ping", sql: "SELECT 1" }];
+    storage3.setItem(dbKey, JSON.stringify(history));
+    storage3.setItem(dbKey + ":saved", JSON.stringify(favorites));
     saveTerminalFontSize(17);
     await storage3.flush();
 
     Object.defineProperty(globalThis, "localStorage", { value: undefined, configurable: true, writable: true });
     refreshDisplaySettings();
-    assert.equal(getDisplaySettings().highlightEnabled, false);
+    assert.equal(getDisplaySettings().highlightEnabled, initialHighlight);
 
-    await installServerBackedStorage(api);
-    assert.equal(getDisplaySettings().highlightEnabled, true);
+    const restored = await installServerBackedStorage(api);
+    assert.deepEqual(JSON.parse(restored.getItem(dbKey)), history);
+    assert.deepEqual(JSON.parse(restored.getItem(dbKey + ":saved")), favorites);
+    assert.equal(getDisplaySettings().highlightEnabled, !initialHighlight);
     assert.equal(loadTerminalFontSize(), 17);
   } finally {
     await bundle.dispose();

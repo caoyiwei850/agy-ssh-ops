@@ -9,6 +9,7 @@ import { z } from "zod";
 import { FileStorageDomainManager, defineDomain, domainTable } from "../src/host/storage-domain.js";
 import { EncryptedCredentialsStore, credentialRef } from "../src/host/credentials-store.js";
 import { createSshOpsService } from "../src/index.js";
+import { DESCRIPTORS } from "../src/descriptors.js";
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -133,6 +134,12 @@ test("Phase 1.3: SshOpsService boots cleanly, registers all 41 tools, and round-
     assert.ok(toolNames.includes("ssh_exec"));
     assert.ok(toolNames.includes("sftp_upload_file"));
     assert.ok(toolNames.includes("db_query"));
+    for (const method of ["dbTest", "dbBind", "dbAudit", "dbSetMode", "dbCancel"]) {
+      const descriptor = DESCRIPTORS.find(d => d.method === method);
+      assert.ok(descriptor?.parameters[0].codec.schema && descriptor.result.schema, method);
+      assert.equal(typeof service[method], "function");
+      assert.ok(!toolNames.includes(method.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase())));
+    }
     assert.ok(toolNames.includes("tunnel_start"));
     assert.ok(toolNames.includes("ssh_session_log_list"));
     assert.ok(toolNames.includes("ssh_batch"));

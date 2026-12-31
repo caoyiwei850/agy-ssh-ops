@@ -70,7 +70,54 @@ async function connectMcpClient(dataDir) {
   return { client, transport };
 }
 
-test("Phase 2: Real MCP stdio server exposes entrypoints, 41 model tools, 5 app-only tools, resources, approval gate, and local SFTP transfer", async t => {
+test("Phase 2: database RPCs share grants and hook-scoped bindings with real MCP tools", async t => {
+  if (!process.getBuiltinModule?.("node:sqlite")) return t.skip("node:sqlite unavailable");
+  const dataDir = makeTempDir("agy-phase2-db-");
+  const { client, transport } = await connectMcpClient(dataDir);
+  t.after(async () => {
+    await client.close();
+    await transport.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const api = new AntigravitySshApi({ callServerTool: request => client.callTool(request) }).forDatabase("chat-A");
+  const model = (name, args = {}) => client.callTool({ name, arguments: { ...args, _conversation_id: "chat-A" } });
+  const config = { name: "probe", type: "sqlite", database: ":memory:", environment: "test" };
+  assert.equal((await api.dbTest(config)).probe, "metadata");
+  assert.equal((await api.dbListConnections()).connections.length, 0);
+  const { dbConnectionId } = await api.dbConnect(config);
+  await api.dbBind(dbConnectionId);
+  const listed = (await model("db_list_connections")).structuredContent;
+  assert.equal(listed.boundId, dbConnectionId);
+  assert.equal(listed.connections[0].environment, "test");
+  assert.equal(listed.connections[0].currentConversation, true);
+  assert.equal(listed.connections[0].readOnly, true);
+  const write = { db_connection_id: dbConnectionId, sql: "CREATE TABLE demo (n INTEGER)" };
+  assert.equal((await model("db_execute", write)).isError, true);
+  await api.dbSetMode(dbConnectionId, false, "once");
+  const missingContext = await client.callTool({ name: "db_execute", arguments: write });
+  assert.equal(missingContext.isError, true);
+  assert.match(missingContext.content[0].text, /Missing conversation ID/);
+  assert.equal((await model("db_execute", write)).structuredContent.affectedRows, 0);
+  await assert.rejects(api.dbExecute(dbConnectionId, "INSERT INTO demo VALUES (1)"), { code: "db-read-only" });
+  await api.dbSetMode(dbConnectionId, false, "disconnect");
+  await api.dbExecute(dbConnectionId, "INSERT INTO demo VALUES (1)");
+  await assert.rejects(api.dbExecute(dbConnectionId, "DELETE FROM demo"), { code: "db-confirm" });
+  assert.equal((await api.dbExecute(dbConnectionId, "DELETE FROM demo", undefined, true)).affectedRows, 1);
+  assert.equal((await api.dbQuery(dbConnectionId, "SELECT 1", [], "local")).rowCount, 1);
+  assert.equal((await api.dbCancel(dbConnectionId, "local")).cancelled, false);
+  await api.dbDisconnect(dbConnectionId);
+  const connect = { type: "sqlite", database: ":memory:", via_ssh: "no" };
+  assert.equal((await model("db_connect", connect)).isError, true);
+  assert.match((await model("db_list_connections")).content[0].text, /disconnected/);
+  await api.dbBind(null);
+  assert.ok((await model("db_connect", connect)).structuredContent.dbConnectionId);
+  const log = await api.dbAudit({ source: "AI", conversationId: "chat-A", format: "json" });
+  assert.ok(JSON.parse(log.content).some(e => e.error === "db-bound"));
+  assert.ok(log.entries.some(e => e.action === "execute" && e.status === "ok" && e.connection === dbConnectionId));
+  assert.equal((await api.dbAudit(10)).days, 10);
+});
+
+test("Phase 2: Real MCP stdio server exposes entrypoints, 41 model tools, 6 app-only tools, resources, approval gate, and local SFTP transfer", async t => {
   const sshd = await startTestSshd();
   const dataDir = makeTempDir("agy-phase2-data-");
   const transferDir = makeTempDir("agy-phase2-transfer-");

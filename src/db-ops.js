@@ -18,6 +18,7 @@ import { assessSqlStatement, assessReadOnlySql, parseDestructiveTarget, QUARANTI
 // the client (default ports, SQL-family checks, CSV/JSON serializers).
 import {
   clickhouseDescribeTable,
+  clickhouseEndpoint,
   clickhouseExecute,
   clickhouseListTables,
   clickhouseQuery,
@@ -250,6 +251,15 @@ export function buildPreviewSql(dialect, table, limit, offset) {
 
 // ── destructive-SQL guard: backup + quarantine (never executes the SQL) ──────
 
+// Only synchronous write dispatch can open the SQLite write window. No await
+// between toggles, including for a failed statement or quarantine rename.
+function sqliteWrite(client, sql, params) {
+  if (!client.prepare("PRAGMA query_only").get().query_only) return sqliteExecute(client, sql, params);
+  client.exec("PRAGMA query_only = OFF");
+  try { return sqliteExecute(client, sql, params); }
+  finally { client.exec("PRAGMA query_only = ON"); }
+}
+
 /** Engine types that support ALTER TABLE ... RENAME for quarantine. */
 const QUARANTINE_CAPABLE_TYPES = new Set(["mysql", "postgresql", "opengauss", "sqlite"]);
 /** DROP DATABASE dumps at most this many tables before declaring the backup partial. */
@@ -453,7 +463,8 @@ export class DbOpsManager {
       } else if (type === "sqlite") {
         // No tunnel, no auth: the file path travels in `database`. Opening is
         // the connection; one prepared statement proves the file is readable.
-        client = await openSqlite(database);
+        client = await openSqlite(database, request.probeOnly === true);
+        client.exec("PRAGMA query_only = ON");
         sqliteQuery(client, "SELECT 1 AS ok", [], 1);
       } else if (type === "clickhouse") {
         // Stateless HTTP: nothing to keep open, so validation is one round-trip
@@ -462,7 +473,9 @@ export class DbOpsManager {
         await clickhouseQuery(probe, "SELECT 1 AS ok", [], {
           signal, fetchImpl: this.fetchImpl, maxRows: 1
         });
-        client = { kind: "clickhouse" };
+        // Metadata probes and later requests must keep the authenticated
+        // tunnel endpoint. The public connection config holds no password.
+        client = { kind: "clickhouse", endpoint: clickhouseEndpoint(probe) };
       } else {
         throw new Error(`unsupported database type: ${type}`);
       }
@@ -488,6 +501,8 @@ export class DbOpsManager {
     }
 
     const record = {
+      environment: request.environment ?? "none",
+      readOnly: request.readOnly ?? true,
       id, type, name: name ?? `${type}:${host ?? database}:${port}`,
       config: { host: host ?? "", port, database, username, ssl: ssl ?? "disabled", sshConnectionId: sshConnectionId ?? null },
       client, tunnel, createdAt: new Date().toISOString(),
@@ -521,6 +536,8 @@ export class DbOpsManager {
     if (!record || record.client !== client || record.dead) return;
     record.dead = true;
     this.dbConnections.delete(id);
+    clearTimeout(record.grantTimer);
+    record.grantWatchers?.forEach(wake => wake());
     // Manual transactions die with the pool: a bounded best-effort ROLLBACK
     // goes out per transaction, and every dedicated connection is destroyed
     // or released-with-error so no pool slot leaks with the transport gone.
@@ -555,9 +572,7 @@ export class DbOpsManager {
     // A logger is optional on the host adapter (including test doubles).
     const host = /** @type {{ctx?: {logger?: {warn?: (...args: unknown[]) => void}}}} */ (this.sshOpsService);
     try { host?.ctx?.logger?.warn?.(...args); } catch {}
-    // ctx.logger is not wired in the DSH host; console output is what reaches
-    // ~/.dsh/web.log, so a transport loss must not stay fully silent there.
-    try { console.warn("[dsh-ssh-ops] db transport lost:", ...args); } catch {}
+    try { console.warn("[agy-ssh-ops] database:", ...args); } catch {}
   }
 
   getRecord(dbConnectionId) {
@@ -787,6 +802,8 @@ export class DbOpsManager {
       timeoutMs: this.dl("end"), label: "db_disconnect tx cleanup"
     }).catch(() => {});
     this.dbConnections.delete(request.dbConnectionId);
+    clearTimeout(record.grantTimer);
+    record.grantWatchers?.forEach(wake => wake());
     // The teardown itself is raced too: pool.end()/quit()/close() wait on the
     // transport, and the record must leave the manager even if it never dies.
     const teardown = (async () => {
@@ -1068,7 +1085,7 @@ export class DbOpsManager {
           if (rows.insertId) insertId = rows.insertId;
         }
       } else if (record.type === "sqlite") {
-        const r = sqliteExecute(record.client, request.sql, request.params ?? []);
+        const r = sqliteWrite(record.client, request.sql, request.params ?? []);
         affectedRows = r.affectedRows;
         if (r.insertId !== null && r.insertId !== undefined) insertId = r.insertId;
       } else if (record.type === "clickhouse") {
@@ -1268,7 +1285,7 @@ export class DbOpsManager {
       if (record.type === "mysql") {
         await this.mysqlQueryOnce(record, "RENAME TABLE ?? TO ??", [identifier, newIdentifier], { signal, label: "db_quarantine_rename" });
       } else if (record.type === "sqlite") {
-        sqliteExecute(record.client, `ALTER TABLE "${bare.replace(/"/g, '""')}" RENAME TO "${candidate.replace(/"/g, '""')}"`, []);
+        sqliteWrite(record.client, `ALTER TABLE "${bare.replace(/"/g, '""')}" RENAME TO "${candidate.replace(/"/g, '""')}"`, []);
       } else {
         await this.pgQueryOnce(record, `ALTER TABLE ${quotePgIdentifier(identifier)} RENAME TO ${quotePgIdentifier(candidate)}`, [], { signal, label: "db_quarantine_rename" });
       }
@@ -1284,7 +1301,7 @@ export class DbOpsManager {
     if (record.type === "mysql") {
       await this.mysqlQueryOnce(record, sql, [], opts);
     } else if (record.type === "sqlite") {
-      sqliteExecute(record.client, sql, []);
+      sqliteWrite(record.client, sql, []);
     } else {
       await this.pgQueryOnce(record, sql, [], opts);
     }
@@ -1341,10 +1358,10 @@ export class DbOpsManager {
       let ddl = null;
       let stats = null;
       if (record.type === "mysql") {
-        const [r] = await this.mysqlQueryOnce(record, "SHOW COLUMNS FROM ??", [request.table], opts);
+        const [r] = await this.mysqlQueryOnce(record, "SHOW FULL COLUMNS FROM ??", [request.table], opts);
         columns = r.map((c) => ({
           name: c.Field, type: c.Type, nullable: c.Null === "YES",
-          key: c.Key, default: c.Default, extra: c.Extra
+          key: c.Key, default: c.Default, extra: c.Extra, comment: c.Comment ?? ""
         }));
         const [idxRows] = await this.mysqlQueryOnce(record, "SHOW INDEX FROM ??", [request.table], opts);
         const byName = new Map();
@@ -1409,12 +1426,18 @@ export class DbOpsManager {
         }
       } else {
         const r = await this.pgQueryOnce(record,
-          "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = $1 AND table_schema = current_schema() ORDER BY ordinal_position",
+          `SELECT c.column_name, format_type(att.atttypid, att.atttypmod) AS data_type, c.is_nullable, c.column_default,
+            col_description(rel.oid, att.attnum) AS comment,
+            EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid=rel.oid AND i.indisprimary AND att.attnum=ANY(i.indkey)) AS pk
+           FROM information_schema.columns c JOIN pg_namespace ns ON ns.nspname=c.table_schema
+           JOIN pg_class rel ON rel.relnamespace=ns.oid AND rel.relname=c.table_name
+           JOIN pg_attribute att ON att.attrelid=rel.oid AND att.attname=c.column_name
+           WHERE c.table_name = $1 AND c.table_schema = current_schema() ORDER BY c.ordinal_position`,
           [bareTable], opts
         );
         columns = r.rows.map((c) => ({
           name: c.column_name, type: c.data_type, nullable: c.is_nullable === "YES",
-          default: c.column_default, extra: null
+          default: c.column_default, extra: null, comment: c.comment ?? "", ...(c.pk ? { key: "PRI" } : {})
         }));
         const idx = await this.pgQueryOnce(record,
           "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1 AND schemaname = current_schema() ORDER BY indexname",
@@ -1628,17 +1651,19 @@ export class DbOpsManager {
   }
 
   touchTransaction(tx) {
+    if (tx.finishing || !this.dbTransactions.has(tx.txId)) return;
     if (tx.timer) clearTimeout(tx.timer);
     tx.timer = setTimeout(() => {
       this.warn(`transaction ${tx.txId} idle for over ${DB_TX_IDLE_MS / 1000}s — rolling back automatically`);
-      this.disposeTransaction(tx.txId, "ROLLBACK").catch(() => {});
+      if (tx.onIdle) void tx.onIdle();
+      else this.disposeTransaction(tx.txId, "ROLLBACK").catch(() => {});
     }, DB_TX_IDLE_MS);
   }
 
   /** Execute one statement inside the transaction (still gated for DROP/TRUNCATE/SHUTDOWN). */
   async dbTxExecute(request) {
     const tx = this.dbTransactions.get(request.txId);
-    if (!tx) return fail("tx-missing", `transaction ${request.txId} not found or already finished`);
+    if (!tx || tx.finishing) return fail("tx-missing", `transaction ${request.txId} not found or already finished`);
     const assessment = assessSqlStatement(request.sql);
     if (assessment.blocked) return fail("unsafe-sql", assessment.reason);
     // The statement already passed the destructive-verb gate above and its
@@ -1707,7 +1732,9 @@ export class DbOpsManager {
 
   async finishTransaction(txId, action, errorCode, signal) {
     const tx = this.dbTransactions.get(txId);
-    if (!tx) return fail("tx-missing", `transaction ${txId} not found or already finished`);
+    if (!tx || tx.finishing) return fail("tx-missing", `transaction ${txId} not found or already finished`);
+    tx.finishing = true;
+    clearTimeout(tx.timer);
     const label = action === "COMMIT" ? "db_tx_commit" : "db_tx_rollback";
     // The connection's connect-time override (if any) travels on the handle.
     const opBudget = tx.handle.opTimeoutMs ?? this.dl("op");
@@ -1742,7 +1769,7 @@ export class DbOpsManager {
       if (tx.timer) clearTimeout(tx.timer);
       try {
         if (tx.handle.kind === "mysql") tx.handle.conn.destroy();
-        else tx.handle.client.release(killed ? new Error(`${label}: connection killed after cancel/timeout`) : undefined);
+        else tx.handle.client.release(error);
       } catch {}
       return fail(errorCode, error.message);
     }
@@ -1751,7 +1778,7 @@ export class DbOpsManager {
   /** Timer/transport-driven cleanup: rolls back and releases the connection. */
   async disposeTransaction(txId, action) {
     const tx = this.dbTransactions.get(txId);
-    if (!tx) return;
+    if (!tx || tx.finishing) return;
     this.dbTransactions.delete(txId);
     if (tx.timer) clearTimeout(tx.timer);
     let killed = false;

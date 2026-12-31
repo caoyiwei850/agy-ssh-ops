@@ -48,7 +48,21 @@ const CONVERSATION_AWARE_TOOLS = new Set([
   "ssh_terminal_sessions",
   "ssh_terminal_context",
   "ssh_shell_integration",
-  "db_connect"
+  "db_connect",
+  "db_list_connections",
+  "db_query",
+  "db_execute",
+  "db_list_tables",
+  "db_describe_table",
+  "db_preview",
+  "db_explain",
+  "db_export",
+  "db_tx_begin",
+  "db_tx_execute",
+  "db_tx_commit",
+  "db_tx_rollback",
+  "db_run",
+  "db_disconnect"
 ]);
 
 function getDataDir() {

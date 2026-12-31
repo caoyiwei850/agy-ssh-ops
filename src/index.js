@@ -35,6 +35,7 @@ import {
 import {
   profileDomainSpec,
   credentialDomainSpec,
+  dbAuditDomainSpec,
   dbProfileDomainSpec,
   knownHostDomainSpec,
   settingsDomainSpec,
@@ -49,6 +50,7 @@ import { SettingsMethods } from "./service/settings.js";
 import { TerminalMethods } from "./service/terminal.js";
 import { BatchMethods } from "./service/batch.js";
 import { DatabaseMethods } from "./service/database.js";
+import { DbAudit } from "./service/db-audit.js";
 import { ExecMethods } from "./service/exec.js";
 import { BrowserTransfers } from "./service/browser-transfers.js";
 import { AgentUploadMethods } from "./service/agent-uploads.js";
@@ -63,6 +65,7 @@ export { proxyDialTarget, LEGACY_VRP_ALGORITHMS, isKexMismatchError, normalizeTe
 export {
   profileDomainSpec,
   credentialDomainSpec,
+  dbAuditDomainSpec,
   dbProfileDomainSpec,
   knownHostDomainSpec,
   settingsDomainSpec,
@@ -74,6 +77,12 @@ export { HostRuntimeContext } from "./host/runtime-context.js";
 export class SshOpsService {
   /** connectionId -> live connection record */
   connections = new Map();
+  /** @type {Map<string, AbortController>} */
+  dbQueries = new Map();
+  /** @type {Map<string, string>} */
+  dbBindings = new Map();
+  /** @type {Map<string, () => void>} */
+  dbWatches = new Map();
   /** sessionId -> live PTY shell session record */
   sessions = new Map();
   /** sessionId -> tombstoned exit records for late reads */
@@ -148,7 +157,7 @@ export class SshOpsService {
       }
       this.operatorApprovals.clear();
       this.activeConnectionId = null;
-      try { this.dbOps?.closeAll().catch(() => {}); } catch {}
+      await this.dbOps.closeAll();
     }, "ssh-ops: cleanup");
   }
 
@@ -165,6 +174,16 @@ export class SshOpsService {
     const dbDomain = await this.ctx.storageDomain.open(dbProfileDomainSpec);
     this.dbProfileTable = dbDomain.table("profiles");
     this.ctx.effect(() => () => dbDomain.close(), "ssh-ops: db profile domain close");
+
+    const audit = await this.ctx.storageDomain.open(dbAuditDomainSpec);
+    this.auditStore = new DbAudit(audit);
+    this.ctx.effect(() => async () => {
+      for (const controller of this.dbQueries.values()) controller.abort();
+      for (const wake of this.dbWatches.values()) wake();
+      this.dbBindings.clear();
+      await this.auditStore.stop();
+      audit.close();
+    }, "ssh-ops: database audit close");
 
     const knownHostDomain = await this.ctx.storageDomain.open(knownHostDomainSpec);
     this.knownHostTable = knownHostDomain.table("known_hosts");
