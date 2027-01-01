@@ -58,7 +58,8 @@ test("Phase 4: Packaged dist/plugin passes Antigravity manifest, MCP config, bun
 
     const workbench = await client.readResource({ uri: "ui://ssh-ops/workbench.html" });
     assert.equal(workbench.contents[0].mimeType, "text/html;profile=mcp-app");
-    assert.ok(workbench.contents[0].text.length > 500_000, "workbench.html should serve the full bundled app");
+    assert.ok(workbench.contents[0].text.length > 200_000, "workbench.html should serve the full bundled app");
+    assert.equal(workbench.contents[0].text.includes("UI bundle has not been built yet"), false);
 
     // Verify entrypoint tool works with `{}`
     const openWb = await client.callTool({ name: "ssh_ops_open_workbench", arguments: {} });

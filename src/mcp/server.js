@@ -112,7 +112,7 @@ export async function createAgySshOpsMcpServer({
   service.ctx.provide("approval", approvalGate);
 
   const server = new Server(
-    { name: "agy-ssh-ops", version: "0.2.3" },
+    { name: "agy-ssh-ops", version: "0.2.4" },
     {
       capabilities: {
         tools: { listChanged: true },

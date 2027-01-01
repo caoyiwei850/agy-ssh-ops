@@ -1,6 +1,6 @@
 {
   "name": "agy-ssh-ops",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Native Antigravity plugin (MCP Server + MCP Apps UI) for SSH terminal, SFTP, port forwarding, session logs, and multi-engine database operations.",
   "license": "MIT",
   "repository": {
