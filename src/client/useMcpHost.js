@@ -6,12 +6,12 @@
  * `{ ready, error, app, api, credentials, capabilities, toolResult }`.
  */
 import * as React from "react";
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "./mcp-app-bridge.js";
 import { createAntigravityCredentials, createAntigravitySshApi } from "./mcp-api.js";
 import { installServerBackedStorage } from "./server-storage.js";
 import { setLanguage } from "./locale.js";
 
-const { useEffect, useState } = React;
+const { useEffect, useRef, useState } = React;
 
 function applyHostContext(ctx) {
   if (!ctx) return;
@@ -32,7 +32,10 @@ function applyHostContext(ctx) {
   }
 }
 
-export function useMcpHost(appName) {
+export function useMcpHost(appName, options = {}) {
+  const onConnectedRef = useRef(options.onConnected);
+  onConnectedRef.current = options.onConnected;
+
   const [state, setState] = useState({
     ready: false,
     error: null,
@@ -40,7 +43,8 @@ export function useMcpHost(appName) {
     api: null,
     credentials: null,
     capabilities: {},
-    toolResult: null
+    toolResult: null,
+    initResult: null
   });
 
   useEffect(() => {
@@ -66,14 +70,16 @@ export function useMcpHost(appName) {
         const api = createAntigravitySshApi(app);
         const credentials = createAntigravityCredentials(app);
 
-        // Sync stored language preference & hydrate ServerBackedStorage before rendering UI.
-        await installServerBackedStorage(api);
-        try {
-          const langRes = await api.languageGet();
-          if (langRes?.language && langRes.autoApplySystemLanguage === false) {
-            setLanguage(langRes.language);
-          }
-        } catch {}
+        // Hydrate ServerBackedStorage, language preference, and caller bootstrap data in parallel.
+        const onConnected = onConnectedRef.current;
+        const [, langRes, initResult] = await Promise.all([
+          installServerBackedStorage(api),
+          api.languageGet().catch(() => null),
+          onConnected ? Promise.resolve().then(() => onConnected(api)).catch(() => null) : Promise.resolve(null)
+        ]);
+        if (langRes?.language && langRes.autoApplySystemLanguage === false) {
+          setLanguage(langRes.language);
+        }
 
         if (!alive) return;
         setState((prev) => ({
@@ -83,7 +89,8 @@ export function useMcpHost(appName) {
           app,
           api,
           credentials,
-          capabilities
+          capabilities,
+          initResult: initResult ?? null
         }));
       } catch (err) {
         if (!alive) return;
@@ -97,6 +104,7 @@ export function useMcpHost(appName) {
 
     return () => {
       alive = false;
+      app.close();
     };
   }, [appName]);
 

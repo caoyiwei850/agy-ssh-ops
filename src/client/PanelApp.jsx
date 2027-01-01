@@ -13,7 +13,7 @@ import { ApprovalBanner } from "./ApprovalBanner.js";
 import { useLanguage } from "./locale.js";
 import { t } from "../i18n/core.js";
 
-const { useEffect, useState } = React;
+const { useEffect, useRef, useState } = React;
 
 const shellStyles = {
   root: {
@@ -43,24 +43,31 @@ const shellStyles = {
 
 export function PanelApp() {
   useLanguage();
-  const { ready, error, api, credentials, toolResult } = useMcpHost("SSH Terminal");
+  const { ready, error, api, credentials, toolResult, initResult } = useMcpHost("SSH Terminal", {
+    onConnected: (clientApi) => clientApi.call("currentConversation").catch(() => null)
+  });
   const [polledConversationId, setPolledConversationId] = useState(undefined);
-  const [conversationResolved, setConversationResolved] = useState(false);
+  const skippedInitialPoll = useRef(false);
   const toolConversationId = typeof toolResult?.conversationId === "string" && toolResult.conversationId.trim().length > 0
     ? toolResult.conversationId.trim()
     : undefined;
-  const activeConversationId = toolConversationId ?? polledConversationId;
+  const initialConversationId = typeof initResult?.conversationId === "string" && initResult.conversationId.trim().length > 0
+    ? initResult.conversationId.trim()
+    : undefined;
+  const activeConversationId = toolConversationId ?? (
+    polledConversationId === undefined ? initialConversationId : (polledConversationId || undefined)
+  );
   useEffect(() => {
-    if (!ready || !api) return;
-    if (toolConversationId) {
-      setConversationResolved(true);
-      return;
-    }
+    if (!ready || !api || toolConversationId) return;
     return startPoll(async signal => {
+      // Initial currentConversation was already fetched in parallel during useMcpHost bootstrap.
+      if (!skippedInitialPoll.current) {
+        skippedInitialPoll.current = true;
+        return;
+      }
       const current = await api.call("currentConversation").catch(() => null);
       if (!signal.aborted) {
-        setPolledConversationId(current?.conversationId || undefined);
-        setConversationResolved(true);
+        setPolledConversationId(current?.conversationId || null);
       }
     }, 1200);
   }, [ready, api, toolConversationId]);
@@ -73,7 +80,7 @@ export function PanelApp() {
     );
   }
 
-  if (!ready || !api || !conversationResolved) {
+  if (!ready || !api) {
     return (
       <div style={shellStyles.root}>
         <div style={shellStyles.status}>{t("正在加载 SSH 终端…")}</div>

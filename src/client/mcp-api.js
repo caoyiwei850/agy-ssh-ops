@@ -28,7 +28,7 @@ function unwrapToolEnvelope(result, fallbackMethod) {
 }
 
 export class AntigravitySshApi extends SshApi {
-  /** @param {import("@modelcontextprotocol/ext-apps").App} app */
+  /** @param {import("./mcp-app-bridge.js").App} app */
   constructor(app) {
     super(() => undefined);
     this.app = app;
